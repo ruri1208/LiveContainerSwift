@@ -1,0 +1,485 @@
+//
+// AppLauncher.swift
+// App
+//
+// Unified Guest executable preparation, process-entry interception, image loading, and entry execution.
+//
+
+import Foundation
+import Darwin
+import MachO
+import ObjectiveC
+import Combine
+
+// MARK: - Errors
+
+enum AppLauncherError: LocalizedError {
+    case appBundleNotFound
+    case executableNotFound(String)
+    case invalidExecutable(String)
+    case unsupportedFileType(UInt32)
+    case signingRequired
+    case dependencyLoadFailed(path: String, reason: String)
+    case executableLoadFailed(path: String, reason: String)
+    case entryExecutionFailed(String)
+    case sessionAlreadyActive
+    case noActiveSession
+    
+    var errorDescription: String? {
+        switch self {
+        case .appBundleNotFound:
+            return "Guest application bundle was not found."
+        case .executableNotFound(let path):
+            return "Guest executable was not found: \(path)"
+        case .invalidExecutable(let path):
+            return "Invalid Guest executable: \(path)"
+        case .unsupportedFileType(let type):
+            return "Unsupported Mach-O file type: \(type)"
+        case .signingRequired:
+            return "A signing handler is required after patching the Guest executable."
+        case .dependencyLoadFailed(let path, let reason):
+            return "Failed to load dependency \(path): \(reason)"
+        case .executableLoadFailed(let path, let reason):
+            return "Failed to load Guest executable \(path): \(reason)"
+        case .entryExecutionFailed(let reason):
+            return "Failed to execute Guest entry point: \(reason)"
+        case .sessionAlreadyActive:
+            return "A Guest image is already loaded."
+        case .noActiveSession:
+            return "There is no active Guest image session."
+        }
+    }
+}
+
+// MARK: - State
+
+enum AppLauncherState {
+    case idle
+    case preparing
+    case loadingDependencies
+    case loadingExecutable
+    case imageLoadedAwaitingEntryPoint
+    case running
+    case failed(String)
+}
+
+// MARK: - Launcher
+
+@MainActor
+final class AppLauncher: ObservableObject {
+    
+    static let shared = AppLauncher()
+    
+    @Published private(set) var state: AppLauncherState = .idle
+    @Published private(set) var currentSession: LaunchSession?
+    @Published private(set) var lastErrorMessage: String?
+    
+    private var loadedHandles: [UnsafeMutableRawPointer] = []
+    private var activeRuntime: GuestRuntime?
+    private let fileManager = FileManager.default
+    
+    private static let pendingBundlePathKey = "com.ruri.livecontainer.pendingGuestBundlePath"
+    private static let pendingExecutableNameKey = "com.ruri.livecontainer.pendingGuestExecutableName"
+    private static let pendingDataPathKey = "com.ruri.livecontainer.pendingGuestDataPath"
+    private static let pendingTmpPathKey = "com.ruri.livecontainer.pendingGuestTmpPath"
+    
+    private init() {}
+    
+    // MARK: - LiveContainer Two-Phase Process Entry Launch
+    
+    /// Phase 1 (Called from Host UI): Patches and signs the guest binary if needed,
+    /// persists target paths, and exits the Host process so the next launch intercepts before UIApplicationMain.
+    func scheduleGuestLaunchAndRelaunch(
+        _ app: InstalledApp,
+        signingHandler: ((URL) throws -> Void)? = nil
+    ) throws {
+        guard let bundleURL = app.appBundleURL else {
+            throw AppLauncherError.appBundleNotFound
+        }
+        
+        let executableURL = bundleURL
+            .appendingPathComponent(app.executableName, isDirectory: false)
+            .standardizedFileURL
+        
+        guard fileManager.fileExists(atPath: executableURL.path) else {
+            throw AppLauncherError.executableNotFound(executableURL.path)
+        }
+        
+        let originalInfo: MachOLoadCommandInfo
+        do {
+            originalInfo = try MachOEngine.read(from: executableURL)
+        } catch {
+            throw AppLauncherError.invalidExecutable(executableURL.path)
+        }
+        
+        if originalInfo.fileType == UInt32(MH_EXECUTE) {
+            try MachOEngine.patchExecutableForGuest(at: executableURL)
+            if let signingHandler {
+                try signingHandler(bundleURL)
+            } else {
+                try SigningEngine.signApp(at: bundleURL)
+            }
+        } else if originalInfo.fileType != UInt32(MH_DYLIB) &&
+                    originalInfo.fileType != UInt32(MH_BUNDLE) {
+            throw AppLauncherError.unsupportedFileType(originalInfo.fileType)
+        }
+        
+        let defaults = UserDefaults.standard
+        defaults.set(bundleURL.path, forKey: Self.pendingBundlePathKey)
+        defaults.set(app.executableName, forKey: Self.pendingExecutableNameKey)
+        defaults.set(app.dataURL.path, forKey: Self.pendingDataPathKey)
+        defaults.set(app.tmpURL.path, forKey: Self.pendingTmpPathKey)
+        defaults.synchronize()
+        
+        exit(0)
+    }
+    
+    /// Phase 2 (Called at the very top of ContainerEntryPoint.main() BEFORE IPAContainerApp.main()):
+    /// Sets up sandbox environment, swizzles Bundle.main, dlopens dependencies & executable, and invokes entry point once.
+    nonisolated static func launchPendingGuestAtProcessEntry() -> Bool {
+        let defaults = UserDefaults.standard
+        guard let bundlePath = defaults.string(forKey: pendingBundlePathKey),
+              !bundlePath.isEmpty,
+              let executableName = defaults.string(forKey: pendingExecutableNameKey),
+              !executableName.isEmpty else {
+            return false
+        }
+        
+        let dataPath = defaults.string(forKey: pendingDataPathKey)
+        let tmpPath = defaults.string(forKey: pendingTmpPathKey)
+        
+        // Clear launch flags immediately so a failed guest launch does not boot-loop.
+        defaults.removeObject(forKey: pendingBundlePathKey)
+        defaults.removeObject(forKey: pendingExecutableNameKey)
+        defaults.removeObject(forKey: pendingDataPathKey)
+        defaults.removeObject(forKey: pendingTmpPathKey)
+        defaults.synchronize()
+        
+        let bundleURL = URL(fileURLWithPath: bundlePath, isDirectory: true).standardizedFileURL
+        let executableURL = bundleURL
+            .appendingPathComponent(executableName, isDirectory: false)
+            .standardizedFileURL
+        
+        guard FileManager.default.fileExists(atPath: executableURL.path) else {
+            NSLog("[AppLauncher] Guest executable missing at %@", executableURL.path)
+            return false
+        }
+        
+        do {
+            try GuestBundleEnvironment.applyPaths(
+                bundleURL: bundleURL,
+                dataPath: dataPath,
+                tmpPath: tmpPath
+            )
+            
+            GuestBundleEnvironment.switchMainBundle(to: bundleURL)
+            
+            let runtime = GuestRuntime()
+            let plan = try runtime.prepare(
+                bundleURL: bundleURL,
+                executableName: executableName
+            )
+            guard plan.isReady else {
+                let missing = plan.unresolvedDependencies.map(\.name).joined(separator: ", ")
+                NSLog("[AppLauncher] Unresolved dependencies: %@", missing)
+                return false
+            }
+            
+            for depURL in plan.loadOrder {
+                _ = dlerror()
+                if dlopen(depURL.path, RTLD_NOW | RTLD_GLOBAL) == nil {
+                    let msg = dlerror().map { String(cString: $0) } ?? "Unknown dyld error"
+                    NSLog("[AppLauncher] Failed loading dependency %@: %@", depURL.path, msg)
+                    return false
+                }
+            }
+            
+            _ = dlerror()
+            if dlopen(executableURL.path, RTLD_NOW | RTLD_GLOBAL) == nil {
+                let msg = dlerror().map { String(cString: $0) } ?? "Unknown dyld error"
+                NSLog("[AppLauncher] Failed loading executable %@: %@", executableURL.path, msg)
+                return false
+            }
+            
+            _ = try runtime.invokeGuestEntryPoint(at: executableURL)
+            return true
+        } catch {
+            NSLog("[AppLauncher] Entry launch failed: %@", error.localizedDescription)
+            return false
+        }
+    }
+    
+    // MARK: - In-Process Inspection / Loading API (Optional)
+    
+    typealias SigningHandler = (URL) async throws -> Void
+    
+    @discardableResult
+    func prepareAndLoad(
+        app: InstalledApp,
+        signingHandler: SigningHandler? = nil,
+        executeEntryPoint: Bool = false,
+        onProgress: ((String) -> Void)? = nil
+    ) async throws -> LaunchSession {
+        guard currentSession == nil else {
+            throw AppLauncherError.sessionAlreadyActive
+        }
+        
+        state = .preparing
+        lastErrorMessage = nil
+        var temporaryHandles: [UnsafeMutableRawPointer] = []
+        
+        do {
+            guard let bundleURL = app.appBundleURL else {
+                throw AppLauncherError.appBundleNotFound
+            }
+            
+            let executableURL = bundleURL
+                .appendingPathComponent(app.executableName, isDirectory: false)
+                .standardizedFileURL
+            
+            guard fileManager.fileExists(atPath: executableURL.path) else {
+                throw AppLauncherError.executableNotFound(executableURL.path)
+            }
+            
+            onProgress?("Preparing Guest data directories...")
+            try prepareDataDirectories(for: app)
+            
+            setenv("HOME", app.dataURL.path, 1)
+            setenv("CFFIXED_USER_HOME", app.dataURL.path, 1)
+            setenv("TMPDIR", app.tmpURL.path, 1)
+            
+            onProgress?("Inspecting Guest executable...")
+            let originalInfo: MachOLoadCommandInfo
+            do {
+                originalInfo = try MachOEngine.read(from: executableURL)
+            } catch {
+                throw AppLauncherError.invalidExecutable(executableURL.path)
+            }
+            
+            if originalInfo.fileType == UInt32(MH_EXECUTE) {
+                guard let signingHandler else {
+                    throw AppLauncherError.signingRequired
+                }
+                onProgress?("Patching Guest executable...")
+                try MachOEngine.patchExecutableForGuest(at: executableURL)
+                
+                onProgress?("Signing patched Guest application...")
+                try await signingHandler(bundleURL)
+            } else if originalInfo.fileType != UInt32(MH_DYLIB) &&
+                        originalInfo.fileType != UInt32(MH_BUNDLE) {
+                throw AppLauncherError.unsupportedFileType(originalInfo.fileType)
+            }
+            
+            let patchedInfo: MachOLoadCommandInfo
+            do {
+                patchedInfo = try MachOEngine.read(from: executableURL)
+            } catch {
+                throw AppLauncherError.invalidExecutable(executableURL.path)
+            }
+            
+            guard patchedInfo.fileType == UInt32(MH_DYLIB) ||
+                    patchedInfo.fileType == UInt32(MH_BUNDLE) else {
+                throw AppLauncherError.unsupportedFileType(patchedInfo.fileType)
+            }
+            
+            do {
+                _ = try MachOEngine.readEntryInfo(at: executableURL)
+            } catch {
+                throw AppLauncherError.invalidExecutable(executableURL.path)
+            }
+            
+            onProgress?("Resolving Guest dependencies...")
+            let runtime = GuestRuntime()
+            let runtimePlan = try runtime.prepare(
+                bundleURL: bundleURL,
+                executableName: app.executableName
+            )
+            
+            guard runtimePlan.isReady else {
+                let missing = runtimePlan.unresolvedDependencies.map(\.name).joined(separator: ", ")
+                throw AppLauncherError.invalidExecutable("Unresolved dependencies: \(missing)")
+            }
+            
+            state = .loadingDependencies
+            onProgress?("Loading Guest frameworks and libraries...")
+            
+            var loadedLibraryNames: [String] = []
+            for libraryURL in runtimePlan.loadOrder {
+                let path = libraryURL.path
+                _ = dlerror()
+                guard let handle = dlopen(path, RTLD_NOW | RTLD_GLOBAL) else {
+                    throw AppLauncherError.dependencyLoadFailed(path: path, reason: currentDlError())
+                }
+                temporaryHandles.append(handle)
+                loadedLibraryNames.append(libraryURL.lastPathComponent)
+            }
+            
+            state = .loadingExecutable
+            onProgress?("Loading Guest executable image...")
+            _ = dlerror()
+            guard let mainHandle = dlopen(executableURL.path, RTLD_NOW | RTLD_GLOBAL) else {
+                throw AppLauncherError.executableLoadFailed(path: executableURL.path, reason: currentDlError())
+            }
+            temporaryHandles.append(mainHandle)
+            
+            let session = LaunchSession(app: app, loadedLibraries: loadedLibraryNames)
+            loadedHandles = temporaryHandles
+            temporaryHandles.removeAll()
+            activeRuntime = runtime
+            currentSession = session
+            
+            if executeEntryPoint {
+                try executeLoadedGuestEntryPoint(
+                    executableURL: executableURL,
+                    runtime: runtime,
+                    onProgress: onProgress
+                )
+            } else {
+                state = .imageLoadedAwaitingEntryPoint
+                onProgress?("Guest executable image loaded. Entry-point execution is pending.")
+            }
+            
+            return session
+        } catch {
+            releaseHandles(temporaryHandles)
+            state = .failed(error.localizedDescription)
+            lastErrorMessage = error.localizedDescription
+            throw error
+        }
+    }
+    
+    func executeLoadedGuestEntryPoint(
+        executableURL: URL? = nil,
+        runtime: GuestRuntime? = nil,
+        onProgress: ((String) -> Void)? = nil
+    ) throws {
+        let targetRuntime = runtime ?? activeRuntime
+        guard let targetRuntime, let activePlan = targetRuntime.plan else {
+            throw AppLauncherError.noActiveSession
+        }
+        
+        let targetExecutableURL = (executableURL ?? activePlan.executableURL).standardizedFileURL
+        state = .running
+        onProgress?("Executing Guest entry point...")
+        
+        do {
+            _ = try targetRuntime.invokeGuestEntryPoint(at: targetExecutableURL)
+        } catch {
+            throw AppLauncherError.entryExecutionFailed(error.localizedDescription)
+        }
+    }
+    
+    func unloadCurrentImage() throws {
+        guard currentSession != nil else {
+            throw AppLauncherError.noActiveSession
+        }
+        releaseHandles(loadedHandles)
+        loadedHandles.removeAll()
+        activeRuntime?.reset()
+        activeRuntime = nil
+        currentSession = nil
+        lastErrorMessage = nil
+        state = .idle
+    }
+    
+    private func prepareDataDirectories(for app: InstalledApp) throws {
+        let directories: [URL] = [
+            app.dataURL,
+            app.documentsURL,
+            app.libraryURL,
+            app.tmpURL,
+            app.libraryURL.appendingPathComponent("Caches", isDirectory: true),
+            app.libraryURL.appendingPathComponent("Preferences", isDirectory: true)
+        ]
+        for directory in directories {
+            try fileManager.createDirectory(at: directory, withIntermediateDirectories: true)
+        }
+    }
+    
+    private func releaseHandles(_ handles: [UnsafeMutableRawPointer]) {
+        for handle in handles.reversed() {
+            dlclose(handle)
+        }
+    }
+    
+    private func currentDlError() -> String {
+        guard let message = dlerror() else {
+            return "Unknown dyld error."
+        }
+        return String(cString: message)
+    }
+}
+
+// MARK: - Guest Sandbox & Bundle Swizzling
+
+private enum GuestBundleEnvironment {
+    
+    private static var activeGuestBundle: Bundle?
+    private static var swizzledMain = false
+    
+    static func applyPaths(
+        bundleURL: URL,
+        dataPath: String?,
+        tmpPath: String?
+    ) throws {
+        let fm = FileManager.default
+        let resolvedDataURL: URL
+        if let dataPath, !dataPath.isEmpty {
+            resolvedDataURL = URL(fileURLWithPath: dataPath, isDirectory: true)
+        } else {
+            resolvedDataURL = bundleURL.deletingLastPathComponent().appendingPathComponent("Data", isDirectory: true)
+        }
+        
+        let resolvedTmpURL: URL
+        if let tmpPath, !tmpPath.isEmpty {
+            resolvedTmpURL = URL(fileURLWithPath: tmpPath, isDirectory: true)
+        } else {
+            resolvedTmpURL = resolvedDataURL.appendingPathComponent("tmp", isDirectory: true)
+        }
+        
+        let libraryURL = resolvedDataURL.appendingPathComponent("Library", isDirectory: true)
+        let documentsURL = resolvedDataURL.appendingPathComponent("Documents", isDirectory: true)
+        let dirs = [
+            resolvedDataURL,
+            documentsURL,
+            libraryURL,
+            resolvedTmpURL,
+            libraryURL.appendingPathComponent("Caches", isDirectory: true),
+            libraryURL.appendingPathComponent("Preferences", isDirectory: true)
+        ]
+        
+        for dir in dirs {
+            try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+        }
+        
+        setenv("HOME", resolvedDataURL.path, 1)
+        setenv("CFFIXED_USER_HOME", resolvedDataURL.path, 1)
+        setenv("TMPDIR", resolvedTmpURL.path, 1)
+    }
+    
+    static func switchMainBundle(to bundleURL: URL) {
+        guard let bundle = Bundle(url: bundleURL) else { return }
+        activeGuestBundle = bundle
+        
+        guard !swizzledMain else { return }
+        swizzledMain = true
+        
+        if let orig = class_getClassMethod(Bundle.self, #selector(getter: Bundle.main)),
+           let swiz = class_getClassMethod(Bundle.self, #selector(Bundle.lc_guestMainBundle)) {
+            method_exchangeImplementations(orig, swiz)
+        }
+    }
+    
+    static func currentBundle() -> Bundle? {
+        activeGuestBundle
+    }
+}
+
+private extension Bundle {
+    @objc class func lc_guestMainBundle() -> Bundle {
+        if let guest = GuestBundleEnvironment.currentBundle() {
+            return guest
+        }
+        return lc_guestMainBundle()
+    }
+}
