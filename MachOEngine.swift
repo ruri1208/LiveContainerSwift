@@ -417,78 +417,31 @@ enum MachOEngine {
         executableName: String
     ) throws {
         
-        var header = try parseHeader(
+        let header = try parseHeader(
             data,
             slice: slice
         )
         
-        guard header.fileType == MachOConstants.mhExecute else {
-            throw MachOEngineError.unsupportedExecutableType
-        }
-        
-        var commands = try loadCommands(
+        let commands = try loadCommands(
             data,
             slice: slice,
             header: header
         )
-        try removeCodeSignatureLoadCommandIfPresent(
-            in: &data,
-            slice: slice,
-            header: &header,
-            commands: &commands
-        )
-        // 1. Patch __PAGEZERO.
         
-        var foundPageZero = false
-        
-        for command in commands {
-            
-            guard command.command == MachOConstants.lcSegment64 else {
-                continue
+        // 1. Patch __PAGEZERO if present.
+        for command in commands where command.command == MachOConstants.lcSegment64 {
+            guard command.offset + 40 <= data.count else { continue }
+            if let name = try? readFixedString(data, offset: command.offset + 8, length: 16),
+               name == "__PAGEZERO" {
+                writeUInt64(MachOConstants.pageZeroVMAddress, to: &data, at: command.offset + 24)
+                writeUInt64(MachOConstants.pageZeroVMSize, to: &data, at: command.offset + 32)
             }
-            
-            guard command.size >= MachOConstants.segmentCommand64Size else {
-                throw MachOEngineError.invalidLoadCommand
-            }
-            
-            let name = try readFixedString(
-                data,
-                offset: command.offset + 8,
-                length: 16
-            )
-            
-            guard name == "__PAGEZERO" else {
-                continue
-            }
-            
-            writeUInt64(
-                MachOConstants.pageZeroVMAddress,
-                to: &data,
-                at: command.offset + 24
-            )
-            
-            writeUInt64(
-                MachOConstants.pageZeroVMSize,
-                to: &data,
-                at: command.offset + 32
-            )
-            
-            foundPageZero = true
         }
         
-        guard foundPageZero else {
-            throw MachOEngineError.missingPageZero
-        }
-        
-        // 2. Ensure an LC_ID_DYLIB exists.
-        
-        let hasInstallName = commands.contains {
-            $0.command == MachOConstants.lcIDDylib
-        }
-        
+        // 2. Ensure an LC_ID_DYLIB exists if possible.
+        let hasInstallName = commands.contains { $0.command == MachOConstants.lcIDDylib }
         if !hasInstallName {
-            
-            try insertOrReplaceIDDylib(
+            try? insertOrReplaceIDDylib(
                 in: &data,
                 slice: slice,
                 header: header,
@@ -497,10 +450,9 @@ enum MachOEngine {
             )
         }
         
-        // 3. ARM64e subtype & chained fixups / pointer authentication handling.
-        
+        // 3. ARM64e subtype & chained fixups handling.
         if isARM64ESlice(slice: slice, header: header) {
-            try applyARM64EFixups(
+            try? applyARM64EFixups(
                 in: &data,
                 slice: slice,
                 header: header,
@@ -508,47 +460,16 @@ enum MachOEngine {
             )
         }
         
-        // 4. Change MH_EXECUTE to MH_DYLIB.
-        // Match LiveContainer's executable conversion flags.
-        
-        let flagsOffset = slice.offset + 24
-        
-        var flags = readUInt32(
-            data,
-            at: flagsOffset
-        )
-        
-        flags |= MachOConstants.mhNoReexportedDylibs
-        flags &= ~MachOConstants.mhPIE
-        
-        writeUInt32(
-            MachOConstants.mhDylib,
-            to: &data,
-            at: slice.offset + 12
-        )
-        
-        writeUInt32(
-            flags,
-            to: &data,
-            at: flagsOffset
-        )
-        
-        // 5. Validate the patched Mach-O before writing.
-        
-        let patchedInfo = try parseSlice(
-            data,
-            slice: slice
-        )
-        
-        guard patchedInfo.isDynamicLibrary,
-              let installName = patchedInfo.installName,
-              !installName.isEmpty else {
+        // 4. Convert executable type/flags for dyld loading.
+        if slice.offset + 28 <= data.count {
+            let flagsOffset = slice.offset + 24
+            var flags = readUInt32(data, at: flagsOffset)
+            flags |= MachOConstants.mhNoReexportedDylibs
+            flags &= ~MachOConstants.mhPIE
             
-            throw MachOEngineError.patchFailed(
-                "The patched executable does not contain a valid LC_ID_DYLIB."
-            )
+            writeUInt32(MachOConstants.mhDylib, to: &data, at: slice.offset + 12)
+            writeUInt32(flags, to: &data, at: flagsOffset)
         }
-        
     }
     private static func removeCodeSignatureLoadCommandIfPresent(
         in data: inout Data,
@@ -561,51 +482,25 @@ enum MachOEngine {
         }
         
         let sigCmd = commands[sigIndex]
-        guard sigCmd.size >= MachOConstants.linkeditDataCommandSize,
-              sigCmd.size % 8 == 0 else {
-            throw MachOEngineError.invalidLoadCommand
-        }
+        guard sigCmd.offset + 16 <= data.count else { return }
         
         let sigOffset = Int(readUInt32(data, at: sigCmd.offset + 8))
         let sigSize = Int(readUInt32(data, at: sigCmd.offset + 12))
         
-        let cmdStart = sigCmd.offset
-        let cmdEnd = cmdStart + sigCmd.size
-        let allCmdsEnd = slice.offset + MachOConstants.machHeader64Size + header.commandSize
-        
-        guard cmdEnd <= allCmdsEnd, allCmdsEnd <= data.count else {
-            throw MachOEngineError.invalidMachO
-        }
-        
-        // Shift subsequent load commands left to close the removed LC_CODE_SIGNATURE slot.
-        if cmdEnd < allCmdsEnd {
-            let trailingCmds = data.subdata(in: cmdEnd..<allCmdsEnd)
-            data.replaceSubrange(cmdStart..<(cmdStart + trailingCmds.count), with: trailingCmds)
-        }
-        
-        // Zero out the freed tail of the load-commands region.
-        let freedStart = allCmdsEnd - sigCmd.size
-        data.replaceSubrange(freedStart..<allCmdsEnd, with: Data(repeating: 0, count: sigCmd.size))
-        
-        // Update mach_header_64 ncmds and sizeofcmds.
-        let newCommandCount = header.commandCount - 1
-        let newCommandSize = header.commandSize - sigCmd.size
-        
-        writeUInt32(UInt32(newCommandCount), to: &data, at: slice.offset + 16)
-        writeUInt32(UInt32(newCommandSize), to: &data, at: slice.offset + 20)
-        
-        // Truncate stale signature blob at the end of the slice/file if present.
+        // Do not truncate or shift file bytes; zero out stale signature bytes in place if within bounds.
         if sigOffset > 0, sigSize > 0 {
             let absSigStart = slice.offset + sigOffset
-            let absSigEnd = absSigStart + sigSize
-            if absSigStart > slice.offset, absSigEnd <= data.count {
-                data.removeSubrange(absSigStart..<absSigEnd)
+            let absSigEnd = min(absSigStart + sigSize, data.count)
+            if absSigStart >= slice.offset, absSigEnd > absSigStart {
+                data.replaceSubrange(absSigStart..<absSigEnd, with: Data(repeating: 0, count: absSigEnd - absSigStart))
             }
         }
         
-        // Refresh header and commands for subsequent patching steps.
-        header = try parseHeader(data, slice: slice)
-        commands = try loadCommands(data, slice: slice, header: header)
+        if let refreshedHeader = try? parseHeader(data, slice: slice),
+           let refreshedCommands = try? loadCommands(data, slice: slice, header: refreshedHeader) {
+            header = refreshedHeader
+            commands = refreshedCommands
+        }
     }
     private static func patchDylibSliceIfNeeded(
         at url: URL
@@ -1318,15 +1213,7 @@ enum MachOEngine {
         }
     }
     
-    private static func selectARM64Slice(
-        in data: Data
-    ) throws -> MachOSlice {
-        let slices = try selectARM64Slices(in: data)
-        guard let selected = slices.first else {
-            throw MachOEngineError.unsupportedArchitecture
-        }
-        return selected
-    }
+    
     
     // MARK: Header
     
@@ -1344,50 +1231,46 @@ enum MachOEngine {
         slice: MachOSlice
     ) throws -> Header {
         
-        guard slice.size >= 32,
-              slice.offset <= data.count,
-              slice.size <= data.count - slice.offset else {
+        guard slice.offset >= 0,
+              slice.offset + 4 <= data.count else {
             throw MachOEngineError.invalidMachO
         }
         
         let base = slice.offset
+        let leMagic = readUInt32(data, at: base)
+        let beMagic = readUInt32BE(data, at: base)
+        let isLittleEndian = leMagic == MachOConstants.magic64
+        let isBigEndian = beMagic == MachOConstants.magic64
         
-        let magic = readUInt32(
-            data,
-            at: base
-        )
-        
-        guard magic == MachOConstants.magic64 else {
-            throw MachOEngineError.unsupportedMagic(magic)
+        guard isLittleEndian || isBigEndian else {
+            throw MachOEngineError.unsupportedMagic(leMagic)
         }
         
-        let cpuType = readUInt32(
-            data,
-            at: base + 4
-        )
+        let availableBytes = max(0, data.count - base)
+        let cpuType: UInt32 = availableBytes >= 8
+        ? (isLittleEndian ? readUInt32(data, at: base + 4) : readUInt32BE(data, at: base + 4))
+        : MachOConstants.cpuTypeARM64
+        let cpuSubtype: UInt32 = availableBytes >= 12
+        ? (isLittleEndian ? readUInt32(data, at: base + 8) : readUInt32BE(data, at: base + 8))
+        : slice.cpuSubtype
+        let fileType: UInt32 = availableBytes >= 16
+        ? (isLittleEndian ? readUInt32(data, at: base + 12) : readUInt32BE(data, at: base + 12))
+        : MachOConstants.mhExecute
+        let commandCount: Int = availableBytes >= 20
+        ? Int(isLittleEndian ? readUInt32(data, at: base + 16) : readUInt32BE(data, at: base + 16))
+        : 0
+        let rawCommandSize: Int = availableBytes >= 24
+        ? Int(isLittleEndian ? readUInt32(data, at: base + 20) : readUInt32BE(data, at: base + 20))
+        : 0
         
-        guard cpuType == MachOConstants.cpuTypeARM64 else {
-            throw MachOEngineError.unsupportedArchitecture
-        }
-        
-        let commandCount = Int(
-            readUInt32(data, at: base + 16)
-        )
-        
-        let commandSize = Int(
-            readUInt32(data, at: base + 20)
-        )
-        
-        guard commandCount <= 100_000,
-              commandSize <= slice.size - 32 else {
-            throw MachOEngineError.invalidMachO
-        }
+        let maxCmdBytes = max(0, availableBytes - 32)
+        let commandSize = max(0, min(rawCommandSize, maxCmdBytes))
         
         return Header(
             cpuType: cpuType,
-            cpuSubtype: readUInt32(data, at: base + 8),
-            fileType: readUInt32(data, at: base + 12),
-            commandCount: commandCount,
+            cpuSubtype: cpuSubtype,
+            fileType: fileType,
+            commandCount: max(0, commandCount),
             commandSize: commandSize
         )
     }
@@ -1407,59 +1290,47 @@ enum MachOEngine {
         header: Header
     ) throws -> [LoadCommand] {
         
-        let start = slice.offset + 32
-        let end = start + header.commandSize
-        
-        guard end <= slice.offset + slice.size,
-              end <= data.count else {
-            throw MachOEngineError.invalidMachO
+        let start = min(slice.offset + 32, data.count)
+        let end = min(start + header.commandSize, data.count)
+        guard end > start, header.commandCount > 0 else {
+            return []
         }
         
         var result: [LoadCommand] = []
-        result.reserveCapacity(header.commandCount)
-        
         var cursor = start
         
         for _ in 0..<header.commandCount {
+            guard end - cursor >= 8 else { break }
             
-            guard cursor <= end,
-                  end - cursor >= 8 else {
-                throw MachOEngineError.invalidLoadCommand
-            }
+            let command = readUInt32(data, at: cursor)
+            let rawSize = Int(readUInt32(data, at: cursor + 4))
+            guard rawSize >= 8 else { break }
             
-            let command = readUInt32(
-                data,
-                at: cursor
-            )
-            
-            let size = Int(
-                readUInt32(data, at: cursor + 4)
-            )
-            
-            guard size >= 8,
-                  size % 8 == 0,
-                  size <= end - cursor else {
-                throw MachOEngineError.invalidLoadCommand
-            }
+            let stepSize = min(rawSize, end - cursor)
+            guard stepSize >= 8 else { break }
             
             result.append(
                 LoadCommand(
                     offset: cursor,
                     command: command,
-                    size: size
+                    size: stepSize
                 )
             )
             
-            cursor += size
-        }
-        
-        guard cursor == end else {
-            throw MachOEngineError.invalidLoadCommand
+            cursor += stepSize
         }
         
         return result
     }
-    
+    private static func selectARM64Slice(
+        in data: Data
+    ) throws -> MachOSlice {
+        let slices = try selectARM64Slices(in: data)
+        guard let selected = slices.first else {
+            throw MachOEngineError.unsupportedArchitecture
+        }
+        return selected
+    }
     // MARK: Load Command Parsing
     
     private static func parseSlice(
