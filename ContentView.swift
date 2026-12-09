@@ -49,7 +49,7 @@ struct ContentView: View {
                     installedAppsSection
                     
                 }
-                .frame(maxWidth: 760)
+                .frame(maxWidth: 600)
                 .frame(maxWidth: .infinity)
                 .padding(.horizontal, 18)
                 .padding(.top, 18)
@@ -77,12 +77,33 @@ struct ContentView: View {
                     } label: {
                         Image(systemName: "plus")
                             .font(.system(size: 16, weight: .semibold))
-                            .foregroundStyle(.white)
                             .frame(width: 36, height: 36)
-                            .background(accentColor, in: Circle())
+                            .background(.thinMaterial, in: Circle())
                     }
                     .disabled(isWorking)
                     .accessibilityLabel("Import IPA")
+                }
+                ToolbarItemGroup(placement: .navigationBarLeading) {
+                    
+                    NavigationLink {
+                        SettingsView()
+                    } label: {
+                        Image(systemName: "gear")
+                            .font(.system(size: 16, weight: .semibold))
+                            .frame(width: 36, height: 36)
+                            .background(.thinMaterial, in: Circle())
+                    }
+                    .accessibilityLabel("Settings")
+                    NavigationLink {
+                        StorageManageView()
+                    } label: {
+                        Image(systemName: "internaldrive")
+                            .font(.system(size: 16, weight: .semibold))
+                            .frame(width: 36, height: 36)
+                            .background(.thinMaterial, in: Circle())
+                    }
+                    .accessibilityLabel("Sandbox Storage")
+                    
                 }
             }
             .toolbarBackground(.visible, for: .navigationBar)
@@ -438,19 +459,6 @@ struct ContentView: View {
                     subtitle: "\(store.installedApps.count) apps in container",
                     icon: "square.stack.3d.up.fill"
                 )
-                
-                Spacer()
-                
-                Button {
-                    
-                    isImportingIPA = true
-                    
-                } label: {
-                    
-                    Label("Import", systemImage: "plus")
-                        .font(.caption.weight(.semibold))
-                }
-                .disabled(isWorking)
             }
             
             if store.installedApps.isEmpty {

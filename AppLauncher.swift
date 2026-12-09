@@ -124,12 +124,27 @@ final class AppLauncher: ObservableObject {
             throw AppLauncherError.unsupportedFileType(originalInfo.fileType)
         }
         
+        let didArmSimulator = SimulatorModeController.shared.prepareForNativeGuestLaunch(
+            bundleURL: bundleURL
+        )
+        
+        LaunchDiagnosticsStore.shared.recordGuestLaunch(
+            bundleURL: bundleURL,
+            outcome: didArmSimulator
+            ? "Scheduled relaunch (9:16 Simulator Armed)"
+            : "Scheduled relaunch (Native Mode)"
+        )
+        
         let defaults = UserDefaults.standard
         defaults.set(bundleURL.path, forKey: Self.pendingBundlePathKey)
         defaults.set(app.executableName, forKey: Self.pendingExecutableNameKey)
         defaults.set(app.dataURL.path, forKey: Self.pendingDataPathKey)
         defaults.set(app.tmpURL.path, forKey: Self.pendingTmpPathKey)
         defaults.synchronize()
+        
+        if !didArmSimulator {
+            SimulatorModeController.shared.disarm()
+        }
         
         exit(0)
     }
@@ -162,6 +177,13 @@ final class AppLauncher: ObservableObject {
         
         guard FileManager.default.fileExists(atPath: executableURL.path) else {
             NSLog("[AppLauncher] Guest executable missing at %@", executableURL.path)
+            Task { @MainActor in
+                SimulatorModeController.shared.disarm()
+                LaunchDiagnosticsStore.shared.recordGuestLaunch(
+                    bundleURL: bundleURL,
+                    outcome: "Failed: Executable not found"
+                )
+            }
             return false
         }
         
@@ -174,6 +196,20 @@ final class AppLauncher: ObservableObject {
             
             GuestBundleEnvironment.switchMainBundle(to: bundleURL)
             
+            let armedAtEntry: Bool = MainActor.assumeIsolated {
+                let armed = SimulatorModeController.shared.prepareForNativeGuestLaunch(
+                    bundleURL: bundleURL
+                )
+                LaunchDiagnosticsStore.shared.recordGuestLaunch(
+                    bundleURL: bundleURL,
+                    outcome: armed
+                    ? "Launching at entry (9:16 Simulator Armed)"
+                    : "Launching at entry (Native Mode)"
+                )
+                return armed
+            }
+            _ = armedAtEntry
+            
             let runtime = GuestRuntime()
             let plan = try runtime.prepare(
                 bundleURL: bundleURL,
@@ -182,6 +218,13 @@ final class AppLauncher: ObservableObject {
             guard plan.isReady else {
                 let missing = plan.unresolvedDependencies.map(\.name).joined(separator: ", ")
                 NSLog("[AppLauncher] Unresolved dependencies: %@", missing)
+                MainActor.assumeIsolated {
+                    SimulatorModeController.shared.disarm()
+                    LaunchDiagnosticsStore.shared.recordGuestLaunch(
+                        bundleURL: bundleURL,
+                        outcome: "Failed: Unresolved dependencies (\(missing))"
+                    )
+                }
                 return false
             }
             
@@ -190,6 +233,13 @@ final class AppLauncher: ObservableObject {
                 if dlopen(depURL.path, RTLD_NOW | RTLD_GLOBAL) == nil {
                     let msg = dlerror().map { String(cString: $0) } ?? "Unknown dyld error"
                     NSLog("[AppLauncher] Failed loading dependency %@: %@", depURL.path, msg)
+                    MainActor.assumeIsolated {
+                        SimulatorModeController.shared.disarm()
+                        LaunchDiagnosticsStore.shared.recordGuestLaunch(
+                            bundleURL: bundleURL,
+                            outcome: "Failed loading dependency: \(msg)"
+                        )
+                    }
                     return false
                 }
             }
@@ -198,13 +248,33 @@ final class AppLauncher: ObservableObject {
             if dlopen(executableURL.path, RTLD_NOW | RTLD_GLOBAL) == nil {
                 let msg = dlerror().map { String(cString: $0) } ?? "Unknown dyld error"
                 NSLog("[AppLauncher] Failed loading executable %@: %@", executableURL.path, msg)
+                MainActor.assumeIsolated {
+                    SimulatorModeController.shared.disarm()
+                    LaunchDiagnosticsStore.shared.recordGuestLaunch(
+                        bundleURL: bundleURL,
+                        outcome: "Failed loading executable: \(msg)"
+                    )
+                }
                 return false
             }
             
             _ = try runtime.invokeGuestEntryPoint(at: executableURL)
+            MainActor.assumeIsolated {
+                LaunchDiagnosticsStore.shared.recordGuestLaunch(
+                    bundleURL: bundleURL,
+                    outcome: "Entry point invoked"
+                )
+            }
             return true
         } catch {
             NSLog("[AppLauncher] Entry launch failed: %@", error.localizedDescription)
+            MainActor.assumeIsolated {
+                SimulatorModeController.shared.disarm()
+                LaunchDiagnosticsStore.shared.recordGuestLaunch(
+                    bundleURL: bundleURL,
+                    outcome: "Failed: \(error.localizedDescription)"
+                )
+            }
             return false
         }
     }
@@ -227,6 +297,18 @@ final class AppLauncher: ObservableObject {
         state = .preparing
         lastErrorMessage = nil
         var temporaryHandles: [UnsafeMutableRawPointer] = []
+        let didArmSimulator = app.appBundleURL.map {
+            SimulatorModeController.shared.prepareForNativeGuestLaunch(bundleURL: $0)
+        } ?? false
+        
+        if let bundleURL = app.appBundleURL {
+            LaunchDiagnosticsStore.shared.recordGuestLaunch(
+                bundleURL: bundleURL,
+                outcome: executeEntryPoint
+                ? "Running in-process launch"
+                : "Loading image in-process"
+            )
+        }
         
         do {
             guard let bundleURL = app.appBundleURL else {
@@ -341,9 +423,18 @@ final class AppLauncher: ObservableObject {
             
             return session
         } catch {
+            if didArmSimulator {
+                SimulatorModeController.shared.disarm()
+            }
             releaseHandles(temporaryHandles)
             state = .failed(error.localizedDescription)
             lastErrorMessage = error.localizedDescription
+            if let bundleURL = app.appBundleURL {
+                LaunchDiagnosticsStore.shared.recordGuestLaunch(
+                    bundleURL: bundleURL,
+                    outcome: "Failed: \(error.localizedDescription)"
+                )
+            }
             throw error
         }
     }
@@ -373,6 +464,7 @@ final class AppLauncher: ObservableObject {
         guard currentSession != nil else {
             throw AppLauncherError.noActiveSession
         }
+        SimulatorModeController.shared.disarm()
         releaseHandles(loadedHandles)
         loadedHandles.removeAll()
         activeRuntime?.reset()
