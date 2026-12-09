@@ -273,7 +273,7 @@ private struct GuestSandboxDetailView: View {
                 appIdentitySection
                 directoriesBreakdownSection
             }
-            .frame(maxWidth: 760)
+            .frame(maxWidth: 600)
             .frame(maxWidth: .infinity)
             .padding(.horizontal, 18)
             .padding(.top, 18)
@@ -356,7 +356,7 @@ private struct GuestSandboxDetailView: View {
             VStack(spacing: 0) {
                 folderRow(name: "App Bundle (.app)", bytes: summary.appBundleBytes, icon: "app.fill")
                 Divider().padding(.leading, 56)
-                folderRow(name: "Data Folder", bytes: summary.dataFolderBytes, icon: "externaldrive.fill")
+                folderRow(name: "App Data", bytes: summary.dataFolderBytes, icon: "externaldrive.fill")
                 Divider().padding(.leading, 56)
                 folderRow(name: "Documents", bytes: summary.documentsBytes, icon: "doc.fill")
                 Divider().padding(.leading, 56)

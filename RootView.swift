@@ -85,9 +85,9 @@ struct RootView: View {
                 // Transparent bottom spacer so floating toolbar never overlaps scrollable content.
                 ZStack{
                     
-                        Color.clear
-                            .frame(height: 84)
-                            .allowsHitTesting(false)
+                    Color.clear
+                        .frame(height: 84)
+                        .allowsHitTesting(false)
                     
                     
                     liquidGlassBottomToolbar

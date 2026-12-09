@@ -1,4 +1,3 @@
-
 //
 // CertificateManager.swift
 // App
@@ -22,8 +21,35 @@ struct P12ImportResult {
     let canSign: Bool
     let importWarning: String?
     
+    var certificateID: String? {
+        Self.extractAppleID(from: subjectName)
+    }
+    
     var certificateData: Data? {
         SecCertificateCopyData(certificate) as Data
+    }
+    
+    static func extractAppleID(from text: String?) -> String? {
+        guard let text, !text.isEmpty else { return nil }
+        
+        let patterns = [
+            #"(?:iPhone|Apple)\s+(?:Developer|Distribution)[^:\n]*:\s*([A-Za-z0-9]{10})"#,
+            #"\(([A-Za-z0-9]{10})\)"#,
+            #"\b([A-Za-z0-9]{10})\b"#
+        ]
+        
+        for pattern in patterns {
+            guard let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) else {
+                continue
+            }
+            let range = NSRange(text.startIndex..<text.endIndex, in: text)
+            if let match = regex.firstMatch(in: text, range: range),
+               match.numberOfRanges > 1,
+               let r = Range(match.range(at: 1), in: text) {
+                return String(text[r])
+            }
+        }
+        return nil
     }
 }
 
@@ -105,7 +131,6 @@ final class CertificateManager {
     /// 2. Custom pure Swift PKCS#12 parser.
     ///
     /// The password is never stored.
-    
     func importPKCS12(
         data: Data,
         password: String
@@ -169,13 +194,6 @@ final class CertificateManager {
             return nil
         }
         
-        // Security.framework guarantees that this dictionary
-        // entry contains a SecIdentity.
-        //
-        // Check its Core Foundation type before bridging.
-        // This avoids the "conditional downcast always succeeds"
-        // compiler warning.
-        
         let identityObject = identityValue as CFTypeRef
         
         guard CFGetTypeID(identityObject) == SecIdentityGetTypeID() else {
@@ -197,8 +215,6 @@ final class CertificateManager {
         warning: String?
     ) throws -> P12ImportResult {
         
-        // Obtain the certificate associated with the identity.
-        
         var certificate: SecCertificate?
         
         let certificateStatus = SecIdentityCopyCertificate(
@@ -210,8 +226,6 @@ final class CertificateManager {
               let certificate else {
             throw CertificateManagerError.certificateNotFound
         }
-        
-        // Verify that the private key is accessible.
         
         var privateKey: SecKey?
         
@@ -225,8 +239,6 @@ final class CertificateManager {
             throw CertificateManagerError.identityNotFound
         }
         
-        // Verify that the certificate contains readable data.
-        
         let certificateData = SecCertificateCopyData(
             certificate
         ) as Data
@@ -235,13 +247,9 @@ final class CertificateManager {
             throw CertificateManagerError.invalidCertificate
         }
         
-        // Obtain the certificate subject.
-        
         let subjectName =
         SecCertificateCopySubjectSummary(certificate)
         as String? ?? "Unknown Certificate"
-        
-        // The identity and private key are both available.
         
         _ = privateKey
         

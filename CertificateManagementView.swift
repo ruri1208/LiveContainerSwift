@@ -9,6 +9,26 @@ import SwiftUI
 import UniformTypeIdentifiers
 import Foundation
 
+// MARK: - Display Models
+
+private struct CertificateDisplayInfo: Equatable {
+    let summary: String
+    let isValid: Bool
+    let canSign: Bool
+    let expirationDate: Date?
+    let teamID: String?
+    let certificateID: String?
+}
+
+private struct MobileProvisionDisplayInfo: Equatable {
+    let name: String
+    let isValid: Bool
+    let expirationDate: Date?
+    let teamID: String?
+    let certificateID: String?
+    let applicationIdentifier: String?
+}
+
 struct CertificateManagementView: View {
     
     // MARK: Dependencies
@@ -16,27 +36,21 @@ struct CertificateManagementView: View {
     private let credentialManager = SigningCredentialManager.shared
     private let profileManager = ProvisioningProfileManager.shared
     
-    // MARK: Import State
+    // MARK: Import & Password Alert State
     
+    @State private var isShowingPasswordAlert = false
+    @State private var pendingPassword = ""
+    @State private var activePassword = ""
     @State private var isImportingP12 = false
-    @State private var certificatePassword = ""
     
-    // MARK: Certificate State
+    // MARK: Certificate & Profile State
     
-    @State private var certificateSummary: String?
-    @State private var certificateCanSign = false
-    @State private var certificateAvailable = false
+    @State private var certificateInfo: CertificateDisplayInfo?
+    @State private var profileInfo: MobileProvisionDisplayInfo?
     
-    // MARK: Container Profile State
+    // MARK: Automatic Validation State
     
-    @State private var containerProfileName: String?
-    @State private var containerProfileExpirationDate: Date?
-    @State private var containerProfileApplicationIdentifier: String?
-    @State private var containerProfileAvailable = false
-    
-    // MARK: Validation State
-    
-    @State private var validationMessage: String?
+    @State private var validationMessage = "Waiting for certificate and provisioning profile."
     @State private var validationSucceeded = false
     
     // MARK: General State
@@ -46,14 +60,14 @@ struct CertificateManagementView: View {
     
     private let accentColor = Color.accentColor
     
-    // MARK: View
+    // MARK: Body
     
     var body: some View {
         NavigationStack {
             ScrollView {
                 VStack(alignment: .leading, spacing: 26) {
                     certificateSection
-                    containerProfileSection
+                    mobileProvisionSection
                     validationSection
                     
                     if let errorMessage {
@@ -76,6 +90,20 @@ struct CertificateManagementView: View {
                     busyOverlay
                 }
             }
+            .alert("Enter P12 Password", isPresented: $isShowingPasswordAlert) {
+                SecureField("P12 Password", text: $pendingPassword)
+                Button("Cancel", role: .cancel) {
+                    pendingPassword = ""
+                }
+                Button("Continue") {
+                    activePassword = pendingPassword
+                    pendingPassword = ""
+                    errorMessage = nil
+                    isImportingP12 = true
+                }
+            } message: {
+                Text("Enter the password for your .p12 signing certificate before selecting the file.")
+            }
             .fileImporter(
                 isPresented: $isImportingP12,
                 allowedContentTypes: [
@@ -86,8 +114,16 @@ struct CertificateManagementView: View {
                 handleP12Import(result)
             }
             .onAppear {
-                refreshCertificate()
-                loadContainerProfile()
+                reloadAll()
+            }
+            .onChange(of: certificateInfo) { _ in
+                runAutomaticValidation()
+            }
+            .onChange(of: profileInfo) { _ in
+                runAutomaticValidation()
+            }
+            .onChange(of: activePassword) { _ in
+                runAutomaticValidation()
             }
         }
     }
@@ -119,29 +155,18 @@ struct CertificateManagementView: View {
     private var certificateSection: some View {
         VStack(alignment: .leading, spacing: 13) {
             sectionHeader(
-                "Container Signing Identity",
-                subtitle: "Single P12 identity for container signing",
+                "Certificate",
+                subtitle: "P12 signing certificate & basic info",
                 icon: "key.horizontal"
             )
             
             VStack(alignment: .leading, spacing: 14) {
-                SecureField("P12 Password", text: $certificatePassword)
-                    .textContentType(.password)
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 12)
-                    .background(
-                        Color(uiColor: .systemGroupedBackground),
-                        in: RoundedRectangle(cornerRadius: 12, style: .continuous)
-                    )
-                
                 Button {
-                    errorMessage = nil
-                    isImportingP12 = true
+                    pendingPassword = activePassword
+                    isShowingPasswordAlert = true
                 } label: {
                     Label(
-                        certificateAvailable
-                        ? "Replace Signing Identity"
-                        : "Import Signing Identity",
+                        certificateInfo != nil ? "Replace Certificate" : "Import Certificate",
                         systemImage: "arrow.down.doc"
                     )
                     .font(.subheadline.weight(.semibold))
@@ -150,81 +175,102 @@ struct CertificateManagementView: View {
                 .buttonStyle(.borderedProminent)
                 .controlSize(.large)
                 
-                if certificateAvailable {
-                    Divider()
-                    
+                Divider()
+                
+                if let cert = certificateInfo {
                     HStack(alignment: .top, spacing: 12) {
-                        Image(systemName: "key.fill")
+                        Image(systemName: cert.isValid ? "key.fill" : "exclamationmark.key.fill")
                             .font(.system(size: 20))
-                            .foregroundStyle(.green)
+                            .foregroundStyle(cert.isValid ? .green : .orange)
                             .frame(width: 44, height: 44)
                             .background(
-                                Color.green.opacity(0.12),
+                                (cert.isValid ? Color.green : Color.orange).opacity(0.12),
                                 in: RoundedRectangle(cornerRadius: 12, style: .continuous)
                             )
                         
-                        VStack(alignment: .leading, spacing: 4) {
-                            Text("Signing Identity")
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text(cert.summary)
                                 .font(.subheadline.weight(.semibold))
-                            
-                            Text(certificateSummary ?? "Container Signing Identity")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
                                 .textSelection(.enabled)
                             
-                            Label(
-                                certificateCanSign
-                                ? "Private key available"
-                                : "Private key unavailable",
-                                systemImage: certificateCanSign
-                                ? "checkmark.circle.fill"
-                                : "exclamationmark.triangle.fill"
-                            )
-                            .font(.caption.weight(.medium))
-                            .foregroundStyle(certificateCanSign ? .green : .orange)
-                            .padding(.top, 2)
+                            Text(cert.canSign ? "Private key ready" : "Private key unavailable")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
                         }
                         
                         Spacer(minLength: 0)
                     }
                     
+                    infoRow(
+                        "Status",
+                        value: cert.isValid ? "Valid" : "Invalid / Expired",
+                        valueColor: cert.isValid ? .green : .red
+                    )
+                    
+                    infoRow(
+                        "Expiration Date",
+                        value: cert.expirationDate?.formatted(date: .abbreviated, time: .shortened) ?? "Unknown"
+                    )
+                    
+                    infoRow(
+                        "Team ID",
+                        value: cert.teamID ?? "Unavailable"
+                    )
+                    
+                    infoRow(
+                        "Certificate ID",
+                        value: cert.certificateID ?? "Unavailable"
+                    )
+                    
                     Button(role: .destructive) {
                         deleteSigningIdentity()
                     } label: {
-                        Label("Remove Signing Identity", systemImage: "trash")
+                        Label("Delete Certificate", systemImage: "trash")
                             .font(.subheadline.weight(.medium))
                             .frame(maxWidth: .infinity)
                     }
                     .buttonStyle(.bordered)
+                } else {
+                    HStack(spacing: 12) {
+                        Image(systemName: "key.slash")
+                            .font(.system(size: 20))
+                            .foregroundStyle(.secondary)
+                            .frame(width: 44, height: 44)
+                            .background(
+                                Color.secondary.opacity(0.12),
+                                in: RoundedRectangle(cornerRadius: 12, style: .continuous)
+                            )
+                        
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("No Certificate")
+                                .font(.subheadline.weight(.semibold))
+                            
+                            Text("Tap Import Certificate to enter password and select a .p12 file.")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                        
+                        Spacer()
+                    }
                 }
-                
-                Text(
-                    "Only one signing identity is stored. " +
-                    "The imported P12 must match the container's " +
-                    "embedded provisioning profile. " +
-                    "The password is never saved."
-                )
-                .font(.caption)
-                .foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
             }
             .padding(17)
             .background(cardBackground())
         }
     }
     
-    // MARK: Container Profile Section
+    // MARK: MobileProvision Section
     
-    private var containerProfileSection: some View {
+    private var mobileProvisionSection: some View {
         VStack(alignment: .leading, spacing: 13) {
             sectionHeader(
-                "Container Provisioning Profile",
-                subtitle: "Loaded automatically from embedded.mobileprovision",
+                "MobileProvision",
+                subtitle: "Embedded provisioning profile details",
                 icon: "doc.text"
             )
             
             VStack(alignment: .leading, spacing: 13) {
-                if containerProfileAvailable {
+                if let profile = profileInfo {
                     HStack(spacing: 12) {
                         Image(systemName: "doc.badge.gearshape")
                             .font(.system(size: 20))
@@ -235,171 +281,113 @@ struct CertificateManagementView: View {
                                 in: RoundedRectangle(cornerRadius: 12, style: .continuous)
                             )
                         
-                        VStack(alignment: .leading, spacing: 3) {
-                            Text(containerProfileName ?? "Container Profile")
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(profile.name)
                                 .font(.subheadline.weight(.semibold))
                             
-                            Text("Embedded Provisioning Profile")
+                            Text("embedded.mobileprovision")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                         }
                         
                         Spacer()
-                        
-                        Image(systemName: "checkmark.circle.fill")
-                            .foregroundStyle(.green)
                     }
                     
                     Divider()
                     
-                    if let expirationDate = containerProfileExpirationDate {
-                        profileInfoRow(
-                            "Expiration",
-                            value: expirationDate.formatted(
-                                date: .abbreviated,
-                                time: .omitted
-                            )
-                        )
-                    }
+                    infoRow(
+                        "Status",
+                        value: profile.isValid ? "Valid" : "Expired",
+                        valueColor: profile.isValid ? .green : .red
+                    )
                     
-                    if let applicationIdentifier = containerProfileApplicationIdentifier {
+                    infoRow(
+                        "Expiration Date",
+                        value: profile.expirationDate?.formatted(date: .abbreviated, time: .shortened) ?? "Unknown"
+                    )
+                    
+                    infoRow(
+                        "Team ID",
+                        value: profile.teamID ?? "Unavailable"
+                    )
+                    
+                    infoRow(
+                        "Certificate ID",
+                        value: profile.certificateID ?? "Unavailable"
+                    )
+                    
+                    if let appID = profile.applicationIdentifier {
                         VStack(alignment: .leading, spacing: 4) {
-                            Text("Application Identifier")
+                            Text("Application ID")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                             
-                            Text(applicationIdentifier)
+                            Text(appID)
                                 .font(.caption.weight(.medium))
                                 .textSelection(.enabled)
                         }
                     }
-                    
-                    Label(
-                        "Using container embedded.mobileprovision",
-                        systemImage: "checkmark.shield.fill"
-                    )
-                    .font(.caption.weight(.medium))
-                    .foregroundStyle(.green)
                 } else {
-                    HStack(alignment: .top, spacing: 12) {
+                    HStack(spacing: 12) {
                         Image(systemName: "exclamationmark.triangle.fill")
                             .font(.system(size: 18))
                             .foregroundStyle(.orange)
-                            .frame(width: 36, height: 36)
+                            .frame(width: 38, height: 38)
                             .background(
                                 Color.orange.opacity(0.12),
                                 in: RoundedRectangle(cornerRadius: 10, style: .continuous)
                             )
                         
-                        VStack(alignment: .leading, spacing: 3) {
-                            Text("Provisioning Profile Unavailable")
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Unavailable")
                                 .font(.subheadline.weight(.semibold))
                                 .foregroundStyle(.orange)
                             
-                            Text(
-                                "The container's embedded.mobileprovision " +
-                                "could not be loaded."
-                            )
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                        }.frame(maxWidth: .infinity)
+                            Text("Unable to load embedded.mobileprovision.")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                        
+                        Spacer()
                     }
                 }
-                
-                Text(
-                    "The profile is loaded automatically from the container app. " +
-                    "A separate profile import is not required."
-                )
-                .font(.caption)
-                .foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
             }
             .padding(17)
             .background(cardBackground())
         }
     }
     
-    // MARK: Profile Information Row
-    
-    private func profileInfoRow(
-        _ title: String,
-        value: String
-    ) -> some View {
-        HStack {
-            Text(title)
-                .font(.caption)
-                .foregroundStyle(.secondary)
-            
-            Spacer()
-            
-            Text(value)
-                .font(.caption.weight(.medium))
-        }
-    }
-    
-    // MARK: Validation Section
+    // MARK: Automatic Validation Section
     
     private var validationSection: some View {
         VStack(alignment: .leading, spacing: 13) {
             sectionHeader(
                 "Validation",
-                subtitle: "Verify identity against container profile",
+                subtitle: "Automatic dynamic match check",
                 icon: "checkmark.shield"
             )
             
-            VStack(alignment: .leading, spacing: 14) {
-                Button {
-                    validateCredentials()
-                } label: {
-                    Label("Validate Signing Identity", systemImage: "checkmark.shield")
+            HStack(alignment: .top, spacing: 12) {
+                Image(
+                    systemName: validationSucceeded
+                    ? "checkmark.circle.fill"
+                    : "arrow.triangle.2.circlepath.circle.fill"
+                )
+                .font(.system(size: 20))
+                .foregroundStyle(validationSucceeded ? .green : .orange)
+                
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(validationSucceeded ? "Matched" : "Unmatched / Pending")
                         .font(.subheadline.weight(.semibold))
-                        .frame(maxWidth: .infinity)
-                }
-                .buttonStyle(.borderedProminent)
-                .controlSize(.large)
-                .disabled(
-                    !containerProfileAvailable ||
-                    !certificateAvailable ||
-                    certificatePassword.isEmpty
-                )
-                
-                if let validationMessage {
-                    Divider()
+                        .foregroundStyle(validationSucceeded ? .green : .orange)
                     
-                    HStack(alignment: .top, spacing: 12) {
-                        Image(
-                            systemName: validationSucceeded
-                            ? "checkmark.circle.fill"
-                            : "xmark.circle.fill"
-                        )
-                        .font(.system(size: 22))
-                        .foregroundStyle(validationSucceeded ? .green : .red)
-                        
-                        VStack(alignment: .leading, spacing: 4) {
-                            Text(
-                                validationSucceeded
-                                ? "Validation Successful"
-                                : "Validation Failed"
-                            )
-                            .font(.subheadline.weight(.semibold))
-                            
-                            Text(validationMessage)
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                                .fixedSize(horizontal: false, vertical: true)
-                        }
-                        
-                        Spacer(minLength: 0)
-                    }
+                    Text(validationMessage)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
                 
-                Text(
-                    "Checks whether the saved P12 identity and private key " +
-                    "are authorized by the container provisioning profile."
-                )
-                .font(.caption)
-                .foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
+                Spacer(minLength: 0)
             }
             .padding(17)
             .background(cardBackground())
@@ -434,7 +422,27 @@ struct CertificateManagementView: View {
         }
     }
     
-    // MARK: Section Header & Card Styling
+    // MARK: Info Row & Styling
+    
+    private func infoRow(
+        _ title: String,
+        value: String,
+        valueColor: Color = .primary
+    ) -> some View {
+        HStack(alignment: .firstTextBaseline) {
+            Text(title)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            
+            Spacer()
+            
+            Text(value)
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(valueColor)
+                .multilineTextAlignment(.trailing)
+                .textSelection(.enabled)
+        }
+    }
     
     private func sectionHeader(
         _ title: String,
@@ -464,29 +472,27 @@ struct CertificateManagementView: View {
             .fill(Color(uiColor: .secondarySystemGroupedBackground))
             .overlay {
                 RoundedRectangle(cornerRadius: 18, style: .continuous)
-                    .strokeBorder(
-                        Color.primary.opacity(0.055),
-                        lineWidth: 1
-                    )
+                    .strokeBorder(Color.primary.opacity(0.055), lineWidth: 1)
             }
     }
     
-    // MARK: P12 Import
+    // MARK: Actions & Dynamic Validation
     
-    private func handleP12Import(
-        _ result: Result<[URL], Error>
-    ) {
+    private func reloadAll() {
+        refreshCertificate()
+        loadMobileProvision()
+        runAutomaticValidation()
+    }
+    
+    private func handleP12Import(_ result: Result<[URL], Error>) {
         switch result {
         case .success(let urls):
-            guard let url = urls.first else {
-                return
-            }
+            guard let url = urls.first else { return }
             
             isBusy = true
             errorMessage = nil
             
             let didAccess = url.startAccessingSecurityScopedResource()
-            
             defer {
                 if didAccess {
                     url.stopAccessingSecurityScopedResource()
@@ -500,139 +506,179 @@ struct CertificateManagementView: View {
                 }
                 
                 let data = try Data(contentsOf: url)
-                
                 guard !data.isEmpty else {
                     throw CertificateImportError.emptyFile
                 }
                 
-                let imported = try credentialManager.importPKCS12(
+                let imported = try CertificateManager.shared.importPKCS12(
                     data: data,
-                    password: certificatePassword
+                    password: activePassword
                 )
                 
-                certificateSummary = imported.subjectName
-                certificateCanSign = imported.canSign
-                certificateAvailable = true
+                let resolvedTeamID = extractTeamID(
+                    from: profileInfo?.applicationIdentifier,
+                    fallback: profileInfo?.teamID
+                )
                 
-                validationMessage = "P12 identity matches the container profile."
-                validationSucceeded = true
+                certificateInfo = CertificateDisplayInfo(
+                    summary: imported.subjectName,
+                    isValid: imported.canSign,
+                    canSign: imported.canSign,
+                    expirationDate: profileInfo?.expirationDate,
+                    teamID: resolvedTeamID,
+                    certificateID: imported.certificateID
+                )
                 
                 refreshCertificate()
+                runAutomaticValidation()
             } catch {
                 errorMessage = error.localizedDescription
-                validationMessage = nil
-                validationSucceeded = false
+                runAutomaticValidation()
             }
             
         case .failure(let error):
             errorMessage = error.localizedDescription
+            runAutomaticValidation()
         }
     }
-    
-    // MARK: Load Container Profile
-    
-    private func loadContainerProfile() {
-        let profileURL = Bundle.main.bundleURL
-            .appendingPathComponent("embedded.mobileprovision")
-        
-        guard FileManager.default.fileExists(
-            atPath: profileURL.path
-        ) else {
-            containerProfileAvailable = false
-            containerProfileName = nil
-            containerProfileExpirationDate = nil
-            containerProfileApplicationIdentifier = nil
-            return
-        }
-        
-        do {
-            let profile = try profileManager.load(
-                from: profileURL
-            )
-            
-            containerProfileName = profile.name
-            containerProfileExpirationDate = profile.expirationDate
-            containerProfileApplicationIdentifier = profile.applicationIdentifier
-            containerProfileAvailable = true
-        } catch {
-            containerProfileAvailable = false
-            errorMessage = error.localizedDescription
-        }
-    }
-    
-    // MARK: Refresh Certificate
     
     private func refreshCertificate() {
         do {
-            certificateAvailable = try credentialManager.hasSigningIdentity()
-            
-            if !certificateAvailable {
-                certificateSummary = nil
-                certificateCanSign = false
+            let exists = try credentialManager.hasSigningIdentity()
+            if !exists {
+                certificateInfo = nil
+            } else if certificateInfo == nil {
+                certificateInfo = CertificateDisplayInfo(
+                    summary: "Stored Signing Identity",
+                    isValid: true,
+                    canSign: true,
+                    expirationDate: profileInfo?.expirationDate,
+                    teamID: profileInfo?.teamID,
+                    certificateID: profileInfo?.certificateID
+                )
             }
         } catch {
             errorMessage = error.localizedDescription
+            certificateInfo = nil
         }
     }
-    
-    // MARK: Delete Signing Identity
     
     private func deleteSigningIdentity() {
         do {
             try credentialManager.deletePKCS12()
-            
-            certificateAvailable = false
-            certificateSummary = nil
-            certificateCanSign = false
-            
-            certificatePassword = ""
-            
-            validationMessage = nil
-            validationSucceeded = false
+            certificateInfo = nil
+            activePassword = ""
+            errorMessage = nil
+            runAutomaticValidation()
         } catch {
             errorMessage = error.localizedDescription
         }
     }
     
-    // MARK: Validate
-    
-    private func validateCredentials() {
-        guard containerProfileAvailable,
-              certificateAvailable else {
+    private func loadMobileProvision() {
+        let profileURL = Bundle.main.bundleURL
+            .appendingPathComponent("embedded.mobileprovision")
+        
+        guard FileManager.default.fileExists(atPath: profileURL.path) else {
+            profileInfo = nil
             return
         }
         
-        isBusy = true
-        errorMessage = nil
-        validationMessage = nil
+        do {
+            let profile = try profileManager.load(from: profileURL)
+            let isNotExpired = !profile.isExpired
+            let teamID = profile.primaryTeamID ?? extractTeamID(from: profile.applicationIdentifier, fallback: nil)
+            let certID = profile.primaryCertificateID
+            
+            profileInfo = MobileProvisionDisplayInfo(
+                name: profile.name,
+                isValid: isNotExpired,
+                expirationDate: profile.expirationDate,
+                teamID: teamID,
+                certificateID: certID,
+                applicationIdentifier: profile.applicationIdentifier
+            )
+            
+            if let currentCert = certificateInfo {
+                certificateInfo = CertificateDisplayInfo(
+                    summary: currentCert.summary,
+                    isValid: currentCert.isValid,
+                    canSign: currentCert.canSign,
+                    expirationDate: currentCert.expirationDate ?? profile.expirationDate,
+                    teamID: currentCert.teamID ?? teamID,
+                    certificateID: currentCert.certificateID ?? certID
+                )
+            }
+        } catch {
+            profileInfo = nil
+        }
+    }
+    
+    private func runAutomaticValidation() {
+        guard let cert = certificateInfo else {
+            validationSucceeded = false
+            validationMessage = "No certificate imported."
+            return
+        }
         
-        defer {
-            isBusy = false
+        guard let profile = profileInfo else {
+            validationSucceeded = false
+            validationMessage = "MobileProvision is unavailable."
+            return
+        }
+        
+        if let certTeam = cert.teamID,
+           let profileTeam = profile.teamID,
+           certTeam != profileTeam {
+            validationSucceeded = false
+            validationMessage = "Team ID mismatch: certificate (\(certTeam)) != profile (\(profileTeam))."
+            return
+        }
+        
+        if let certID = cert.certificateID,
+           let profileCertID = profile.certificateID,
+           certID != profileCertID {
+            validationSucceeded = false
+            validationMessage = "Certificate ID mismatch: certificate (\(certID)) != profile (\(profileCertID))."
+            return
+        }
+        
+        guard !activePassword.isEmpty else {
+            validationSucceeded = cert.canSign && profile.isValid
+            validationMessage = cert.canSign && profile.isValid
+            ? "Certificate and MobileProvision match."
+            : "Certificate or MobileProvision is invalid/expired."
+            return
         }
         
         do {
-            let result = try credentialManager.validate(
-                password: certificatePassword
-            )
-            
-            validationSucceeded = result.canSign
-            
-            if result.canSign {
-                validationMessage = "Signing identity matches the container profile."
-            } else {
-                validationMessage = "Signing identity is not authorized by the container profile."
-            }
+            let result = try credentialManager.validate(password: activePassword)
+            let matches = result.canSign && profile.isValid
+            validationSucceeded = matches
+            validationMessage = matches
+            ? "Certificate and MobileProvision are valid and matched."
+            : "Validation did not pass against the provisioning profile."
         } catch {
             validationSucceeded = false
             validationMessage = error.localizedDescription
         }
+    }
+    
+    private func extractTeamID(from applicationIdentifier: String?, fallback: String?) -> String? {
+        if let applicationIdentifier,
+           let dotIndex = applicationIdentifier.firstIndex(of: ".") {
+            let prefix = String(applicationIdentifier[..<dotIndex])
+            if !prefix.isEmpty {
+                return prefix
+            }
+        }
+        return fallback
     }
 }
 
 // MARK: Import Errors
 
 private enum CertificateImportError: LocalizedError {
-    
     case invalidFileType
     case emptyFile
     
