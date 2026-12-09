@@ -3,7 +3,7 @@ import SwiftUI
 struct IPAContainerApp: App {
     var body: some Scene {
         WindowGroup {
-            ContentView()
+            RootView()
                 .preferredColorScheme(nil)
         }
     }
