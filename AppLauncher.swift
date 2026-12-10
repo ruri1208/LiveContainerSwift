@@ -10,7 +10,7 @@ import Darwin
 import MachO
 import ObjectiveC
 import Combine
-
+import UIKit
 // MARK: - Errors
 
 enum AppLauncherError: LocalizedError {
@@ -24,6 +24,7 @@ enum AppLauncherError: LocalizedError {
     case entryExecutionFailed(String)
     case sessionAlreadyActive
     case noActiveSession
+    case hostRelaunchUnavailable
     
     var errorDescription: String? {
         switch self {
@@ -47,6 +48,8 @@ enum AppLauncherError: LocalizedError {
             return "A Guest image is already loaded."
         case .noActiveSession:
             return "There is no active Guest image session."
+        case .hostRelaunchUnavailable:
+            return "Unable to request Host application relaunch."
         }
     }
 }
@@ -82,11 +85,137 @@ final class AppLauncher: ObservableObject {
     private static let pendingExecutableNameKey = "com.ruri.livecontainer.pendingGuestExecutableName"
     private static let pendingDataPathKey = "com.ruri.livecontainer.pendingGuestDataPath"
     private static let pendingTmpPathKey = "com.ruri.livecontainer.pendingGuestTmpPath"
-    
+    private static let hostBundleIdentifierKey =
+    "com.ruri.livecontainer.hostBundleIdentifier"
     private init() {}
     
     // MARK: - LiveContainer Two-Phase Process Entry Launch
+    // MARK: - Host Process Relaunch
+    private static func clearPendingGuestFlags() {
+        let defaults = UserDefaults.standard
+        defaults.removeObject(forKey: pendingBundlePathKey)
+        defaults.removeObject(forKey: pendingExecutableNameKey)
+        defaults.removeObject(forKey: pendingDataPathKey)
+        defaults.removeObject(forKey: pendingTmpPathKey)
+        defaults.synchronize()
+    }
     
+    private static func returnToHostFromGuest() {
+        Task { @MainActor in
+            
+            let defaults = UserDefaults.standard
+            
+            // Never use Bundle.main here.
+            // Bundle.main has already been switched to the Guest bundle.
+            guard let hostBundleID = defaults.string(
+                forKey: hostBundleIdentifierKey
+            ), !hostBundleID.isEmpty else {
+                NSLog("[AppLauncher] Missing saved Host bundle identifier.")
+                return
+            }
+            
+            GuestReturnController.tearDown()
+            clearPendingGuestFlags()
+            SimulatorModeController.shared.disarm()
+            
+            let success = requestHostRelaunch(
+                bundleIdentifier: hostBundleID
+            )
+            
+            if !success {
+                NSLog("[AppLauncher] Host relaunch request failed.")
+            }
+        }
+    }
+    private static func requestHostRelaunch(
+        bundleIdentifier: String
+    ) -> Bool {
+        
+        guard
+            !bundleIdentifier.isEmpty,
+            let workspaceClass = NSClassFromString("LSApplicationWorkspace"),
+            let configurationClass = NSClassFromString(
+                "_LSOpenConfiguration"
+            ) as? NSObject.Type
+        else {
+            return false
+        }
+        
+        let defaultSelector = NSSelectorFromString("defaultWorkspace")
+        
+        guard let defaultMethod = class_getClassMethod(
+            workspaceClass,
+            defaultSelector
+        ) else {
+            return false
+        }
+        
+        typealias DefaultWorkspaceFunction =
+        @convention(c) (AnyObject, Selector) -> AnyObject
+        
+        let defaultWorkspaceFunction = unsafeBitCast(
+            method_getImplementation(defaultMethod),
+            to: DefaultWorkspaceFunction.self
+        )
+        
+        let workspace = defaultWorkspaceFunction(
+            workspaceClass,
+            defaultSelector
+        )
+        
+        let configuration = configurationClass.init()
+        
+        let openSelector = NSSelectorFromString(
+            "openApplicationWithBundleIdentifier:configuration:completionHandler:"
+        )
+        
+        guard let openMethod = class_getInstanceMethod(
+            type(of: workspace),
+            openSelector
+        ) else {
+            return false
+        }
+        
+        typealias OpenApplicationFunction = @convention(c) (
+            AnyObject,
+            Selector,
+            NSString,
+            AnyObject?,
+            @convention(block) (Bool, NSError?) -> Void
+        ) -> Void
+        
+        let openApplicationFunction = unsafeBitCast(
+            method_getImplementation(openMethod),
+            to: OpenApplicationFunction.self
+        )
+        
+        let completion: @convention(block) (Bool, NSError?) -> Void = {
+            success, error in
+            
+            if success {
+                raise(SIGKILL)
+            } else if let error {
+                NSLog(
+                    "[AppLauncher] Host relaunch failed: %@",
+                    error.localizedDescription
+                )
+            }
+        }
+        
+        // Match LiveContainer's two-attempt relaunch behavior.
+        for _ in 0..<2 {
+            openApplicationFunction(
+                workspace,
+                openSelector,
+                bundleIdentifier as NSString,
+                configuration,
+                completion
+            )
+        }
+        
+        return true
+    }
+
     /// Phase 1 (Called from Host UI): Patches and signs the guest binary if needed,
     /// persists target paths, and exits the Host process so the next launch intercepts before UIApplicationMain.
     func scheduleGuestLaunchAndRelaunch(
@@ -96,7 +225,10 @@ final class AppLauncher: ObservableObject {
         guard let bundleURL = app.appBundleURL else {
             throw AppLauncherError.appBundleNotFound
         }
-        
+        guard let hostBundleID = Bundle.main.bundleIdentifier,
+              !hostBundleID.isEmpty else {
+            throw AppLauncherError.hostRelaunchUnavailable
+        }
         let executableURL = bundleURL
             .appendingPathComponent(app.executableName, isDirectory: false)
             .standardizedFileURL
@@ -136,6 +268,12 @@ final class AppLauncher: ObservableObject {
         )
         
         let defaults = UserDefaults.standard
+        
+        defaults.set(
+            hostBundleID,
+            forKey: Self.hostBundleIdentifierKey
+        )
+        
         defaults.set(bundleURL.path, forKey: Self.pendingBundlePathKey)
         defaults.set(app.executableName, forKey: Self.pendingExecutableNameKey)
         defaults.set(app.dataURL.path, forKey: Self.pendingDataPathKey)
@@ -146,7 +284,12 @@ final class AppLauncher: ObservableObject {
             SimulatorModeController.shared.disarm()
         }
         
-        exit(0)
+        //exit(0)
+        guard Self.requestHostRelaunch(
+            bundleIdentifier: hostBundleID
+        ) else {
+            throw AppLauncherError.hostRelaunchUnavailable
+        }
     }
     
     /// Phase 2 (Called at the very top of ContainerEntryPoint.main() BEFORE IPAContainerApp.main()):
@@ -162,7 +305,15 @@ final class AppLauncher: ObservableObject {
         
         let dataPath = defaults.string(forKey: pendingDataPathKey)
         let tmpPath = defaults.string(forKey: pendingTmpPathKey)
-        
+        // Capture the real Host identity before Bundle.main is swizzled.
+        if let hostBundleID = Bundle.main.bundleIdentifier,
+           !hostBundleID.isEmpty {
+            defaults.set(
+                hostBundleID,
+                forKey: hostBundleIdentifierKey
+            )
+            defaults.synchronize()
+        }
         // Clear launch flags immediately so a failed guest launch does not boot-loop.
         defaults.removeObject(forKey: pendingBundlePathKey)
         defaults.removeObject(forKey: pendingExecutableNameKey)
@@ -258,13 +409,17 @@ final class AppLauncher: ObservableObject {
                 return false
             }
             
-            _ = try runtime.invokeGuestEntryPoint(at: executableURL)
+           // _ = try runtime.invokeGuestEntryPoint(at: executableURL)
             MainActor.assumeIsolated {
                 LaunchDiagnosticsStore.shared.recordGuestLaunch(
                     bundleURL: bundleURL,
                     outcome: "Entry point invoked"
                 )
+                GuestReturnController.attachWhenReady {
+                    Self.returnToHostFromGuest()
+                }
             }
+            _ = try runtime.invokeGuestEntryPoint(at: executableURL)
             return true
         } catch {
             NSLog("[AppLauncher] Entry launch failed: %@", error.localizedDescription)
