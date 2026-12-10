@@ -30,7 +30,12 @@ struct ContentView: View {
     @State private var isImportingIPA = false
     @State private var isWorking = false
     
-    @State private var isSearching = false
+    @State private var isSelecting = false
+    @State private var selectedAppIDs: Set<InstalledApp.ID> = []
+    @State private var showBatchDeleteConfirmation = false
+    
+    @State private var showSearchAlert = false
+    @State private var searchDraft = ""
     @State private var searchText = ""
     @State private var sortOption: InstalledAppSortOption = .recent
     
@@ -43,11 +48,8 @@ struct ContentView: View {
     @State private var showResetConfirmation = false
     
     @State private var shareItem: IPAShareItem?
-    @State private var fullScreenGuestApp: InstalledApp?
     
     var onSelectTab: ((ContainerRootTab) -> Void)? = nil
-    @State private var showImportSourceAlert = false
-    @State private var quickSourceURL = ""
     
     private let accentColor = Color.accentColor
     
@@ -86,19 +88,21 @@ struct ContentView: View {
                     ContainerPresentationModifier(
                         isImportingIPA: $isImportingIPA,
                         showDeleteConfirmation: $showDeleteConfirmation,
+                        showBatchDeleteConfirmation: $showBatchDeleteConfirmation,
                         showResetConfirmation: $showResetConfirmation,
-                        showImportSourceAlert: $showImportSourceAlert,
-                        quickSourceURL: $quickSourceURL,
+                        showSearchAlert: $showSearchAlert,
+                        searchDraft: $searchDraft,
                         showError: $showError,
                         errorMessage: $errorMessage,
                         shareItem: $shareItem,
-                        fullScreenGuestApp: $fullScreenGuestApp,
+                        selectedCount: selectedAppIDs.count,
                         isWorking: isWorking,
                         accentColor: accentColor,
-                        onSelectTab: onSelectTab,
                         onIPAImport: handleIPAImport,
                         onDeleteConfirmed: deleteSelectedApp,
-                        onResetConfirmed: resetSelectedAppData
+                        onBatchDeleteConfirmed: deleteBatchSelectedApps,
+                        onResetConfirmed: resetSelectedAppData,
+                        onSearchConfirmed: applySearchQuery
                     )
                 )
         }
@@ -110,12 +114,6 @@ struct ContentView: View {
     private var mainScrollView: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 26) {
-                if isSearching {
-                    searchBarCard
-                }
-                
-                activeSessionSection
-                
                 installedAppsSection
             }
             .frame(maxWidth: 600)
@@ -131,27 +129,37 @@ struct ContentView: View {
     @ToolbarContentBuilder
     private var containerToolbarContent: some ToolbarContent {
         ToolbarItemGroup(placement: .navigationBarLeading) {
-            importSourceToolbarButton
+            multiSelectToolbarButton
             sortToolbarMenu
         }
         
         ToolbarItemGroup(placement: .navigationBarTrailing) {
             searchToolbarButton
-            importIPAToolbarButton
+            if isSelecting {
+                batchDeleteToolbarButton
+            } else {
+                importIPAToolbarButton
+            }
         }
     }
     
-    private var importSourceToolbarButton: some View {
+    private var multiSelectToolbarButton: some View {
         Button {
-            quickSourceURL = ""
-            showImportSourceAlert = true
+            withAnimation(.easeInOut(duration: 0.2)) {
+                isSelecting.toggle()
+                if !isSelecting {
+                    selectedAppIDs.removeAll()
+                }
+            }
         } label: {
-            Image(systemName: "link")
+            Image(systemName: isSelecting ? "checkmark.circle" : "checklist")
+                .foregroundStyle(isSelecting ? .green : .accentColor)
                 .font(.system(size: 16, weight: .semibold))
                 .frame(width: 36, height: 36)
                 .background(.thinMaterial, in: Circle())
         }
-        .accessibilityLabel("Import Source")
+        .disabled(store.installedApps.isEmpty || isWorking)
+        .accessibilityLabel(isSelecting ? "Done Selecting" : "Select Apps")
     }
     
     private var sortToolbarMenu: some View {
@@ -172,14 +180,10 @@ struct ContentView: View {
     
     private var searchToolbarButton: some View {
         Button {
-            withAnimation(.easeInOut(duration: 0.2)) {
-                isSearching.toggle()
-                if !isSearching {
-                    searchText = ""
-                }
-            }
+            searchDraft = searchText
+            showSearchAlert = true
         } label: {
-            Image(systemName: isSearching ? "xmark" : "magnifyingglass")
+            Image(systemName: searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "magnifyingglass" : "line.3.horizontal.decrease.circle.fill")
                 .font(.system(size: 16, weight: .semibold))
                 .frame(width: 36, height: 36)
                 .background(.thinMaterial, in: Circle())
@@ -200,31 +204,18 @@ struct ContentView: View {
         .accessibilityLabel("Import IPA")
     }
     
-    // MARK: - Search Bar Card
-    
-    private var searchBarCard: some View {
-        HStack(spacing: 10) {
-            Image(systemName: "magnifyingglass")
+    private var batchDeleteToolbarButton: some View {
+        Button(role: .destructive) {
+            showBatchDeleteConfirmation = true
+        } label: {
+            Image(systemName: "trash")
                 .font(.system(size: 16, weight: .semibold))
-                .foregroundStyle(.secondary)
-            
-            TextField("Search by name or bundle ID...", text: $searchText)
-                .textInputAutocapitalization(.never)
-                .autocorrectionDisabled()
-            
-            if !searchText.isEmpty {
-                Button {
-                    searchText = ""
-                } label: {
-                    Image(systemName: "xmark.circle.fill")
-                        .foregroundStyle(.secondary)
-                }
-                .buttonStyle(.plain)
-            }
+                .foregroundStyle(selectedAppIDs.isEmpty ? Color.secondary : Color.red)
+                .frame(width: 36, height: 36)
+                .background(.thinMaterial, in: Circle())
         }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 12)
-        .background(cardBackground())
+        .disabled(selectedAppIDs.isEmpty || isWorking)
+        .accessibilityLabel("Delete Selected Apps")
     }
     
     // MARK: - Section Header
@@ -249,6 +240,14 @@ struct ContentView: View {
             }
             
             Spacer()
+            
+            if !searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                Button("Clear Search") {
+                    searchText = ""
+                    searchDraft = ""
+                }
+                .font(.caption.weight(.semibold))
+            }
         }
     }
     
@@ -266,164 +265,15 @@ struct ContentView: View {
             }
     }
     
-    // MARK: - Active Session
-    
-    private var activeSessionSection: some View {
-        VStack(alignment: .leading, spacing: 13) {
-            sectionHeader(
-                "Guest Runtime",
-                subtitle: "Runtime environment",
-                icon: "cpu"
-            )
-            
-            VStack(alignment: .leading, spacing: 16) {
-                if let session = launcher.currentSession {
-                    activeSessionContent(app:session.app)
-                } else {
-                    idleSessionContent
-                }
-            }
-            .padding(17)
-            .background(cardBackground())
-        }
-    }
-    
-
-    @ViewBuilder
-    private func activeSessionContent(app: InstalledApp) -> some View {
-        HStack(alignment: .top, spacing: 13) {
-            Image(systemName: "app.fill")
-                .font(.system(size: 25))
-                .foregroundStyle(accentColor)
-                .frame(width: 50, height: 50)
-                .background(
-                    accentColor.opacity(0.12),
-                    in: RoundedRectangle(cornerRadius: 13)
-                )
-            
-            VStack(alignment: .leading, spacing: 5) {
-                Text(app.name)
-                    .font(.headline)
-                
-                Text(app.bundleIdentifier)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .textSelection(.enabled)
-            }
-            
-            Spacer(minLength: 0)
-            
-            statusBadge(
-                launcherStatus,
-                color: sessionStatusColor
-            )
-        }
-        
-        Divider()
-        
-        if case .imageLoadedAwaitingEntryPoint = launcher.state {
-            Button {
-                do {
-                    try launcher.executeLoadedGuestEntryPoint()
-                } catch {
-                    presentError(error)
-                }
-            } label: {
-                Label(
-                    "Execute Entry Point",
-                    systemImage: "play.circle.fill"
-                )
-                .frame(maxWidth: .infinity)
-            }
-            .buttonStyle(.borderedProminent)
-            .controlSize(.large)
-            .disabled(isWorking)
-        }
-        
-        Button(role: .destructive) {
-            do {
-                try launcher.unloadCurrentImage()
-            } catch {
-                presentError(error)
-            }
-        } label: {
-            Label(
-                "Unload Guest Image",
-                systemImage: "stop.circle"
-            )
-            .frame(maxWidth: .infinity)
-        }
-        .buttonStyle(.bordered)
-        .controlSize(.large)
-        .disabled(isWorking)
-    }
-    
-    private var idleSessionContent: some View {
-        HStack(spacing: 14) {
-            Image(systemName: "cpu")
-                .font(.system(size: 25))
-                .foregroundStyle(.secondary)
-                .frame(width: 50, height: 50)
-                .background(
-                    Color.primary.opacity(0.055),
-                    in: RoundedRectangle(cornerRadius: 13)
-                )
-            
-            VStack(alignment: .leading, spacing: 5) {
-                Text("No Guest Loaded")
-                    .font(.headline)
-                
-                Text("The runtime is currently idle.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            }
-            
-            Spacer()
-            
-            statusBadge(
-                launcherStatus,
-                color: .secondary
-            )
-        }
-    }
-    
-    // MARK: - Status Badge
-    
-    private func statusBadge(
-        _ title: String,
-        color: Color
-    ) -> some View {
-        HStack(spacing: 5) {
-            Circle()
-                .fill(color)
-                .frame(width: 6, height: 6)
-            
-            Text(title)
-                .font(.system(size: 10, weight: .semibold))
-                .lineLimit(1)
-                .foregroundStyle(color)
-        }
-        .padding(.horizontal, 9)
-        .padding(.vertical, 6)
-        .background(
-            color.opacity(0.11),
-            in: Capsule()
-        )
-    }
-    
     // MARK: - Installed Apps
     
     private var installedAppsSection: some View {
         VStack(alignment: .leading, spacing: 13) {
-            HStack {
-                sectionHeader(
-                    "Installed Apps",
-                    subtitle: displayedApps.count == store.installedApps.count
-                    ? "\(store.installedApps.count) apps in container"
-                    : "Showing \(displayedApps.count) of \(store.installedApps.count) apps",
-                    icon: "square.stack.3d.up.fill"
-                )
-            }
+            sectionHeader(
+                "Installed Apps",
+                subtitle: installedAppsSubtitle,
+                icon: "square.stack.3d.up.fill"
+            )
             
             if store.installedApps.isEmpty {
                 emptyInstalledAppsCard
@@ -433,6 +283,16 @@ struct ContentView: View {
                 installedAppsListCard
             }
         }
+    }
+    
+    private var installedAppsSubtitle: String {
+        if isSelecting {
+            return "\(selectedAppIDs.count) selected"
+        }
+        if displayedApps.count == store.installedApps.count {
+            return "\(store.installedApps.count) apps in container"
+        }
+        return "Showing \(displayedApps.count) of \(store.installedApps.count) apps"
     }
     
     private var emptyInstalledAppsCard: some View {
@@ -492,7 +352,7 @@ struct ContentView: View {
                 
                 if index != displayedApps.count - 1 {
                     Divider()
-                        .padding(.leading, 70)
+                        .padding(.leading, isSelecting ? 104 : 70)
                 }
             }
         }
@@ -501,55 +361,72 @@ struct ContentView: View {
     
     // MARK: - App Row
     
-    private func appRow(
-        _ app: InstalledApp
-    ) -> some View {
-        VStack(alignment: .leading, spacing: 14) {
-            appRowHeader(app)
-            appRowActions(app)
-        }
-        .padding(16)
+    private func appRow(_ app: InstalledApp) -> some View {
+        appRowHeader(app)
+            .padding(16)
+            .contentShape(Rectangle())
+            .onTapGesture {
+                if isSelecting {
+                    toggleAppSelection(app)
+                }
+            }
     }
     
     private func appRowHeader(_ app: InstalledApp) -> some View {
         HStack(alignment: .center, spacing: 13) {
-            NavigationLink {
-                InstalledAppDetailView(app: app)
-            } label: {
-                HStack(alignment: .center, spacing: 13) {
-                    Image(systemName: "app.fill")
-                        .font(.system(size: 25))
-                        .foregroundStyle(accentColor)
-                        .frame(width: 52, height: 52)
-                        .background(
-                            accentColor.opacity(0.11),
-                            in: RoundedRectangle(cornerRadius: 14)
-                        )
-                    
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text(app.name)
-                            .font(.headline)
-                            .foregroundStyle(.primary)
-                            .lineLimit(1)
-                        
-                        Text(app.bundleIdentifier)
-                            .font(.system(size: 11))
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
-                        
-                        Text("Version \(app.version)")
-                            .font(.caption2)
-                            .foregroundStyle(.tertiary)
-                    }
-                    
-                    Spacer(minLength: 4)
-                }
-                .contentShape(Rectangle())
+            if isSelecting {
+                Image(systemName: selectedAppIDs.contains(app.id) ? "checkmark.circle.fill" : "circle")
+                    .font(.system(size: 21, weight: .semibold))
+                    .foregroundStyle(selectedAppIDs.contains(app.id) ? accentColor : .secondary)
             }
-            .buttonStyle(.plain)
             
-            appRowMenu(app)
+            Image(systemName: "app.fill")
+                .font(.system(size: 25))
+                .foregroundStyle(accentColor)
+                .frame(width: 52, height: 52)
+                .background(
+                    accentColor.opacity(0.11),
+                    in: RoundedRectangle(cornerRadius: 14)
+                )
+            
+            VStack(alignment: .leading, spacing: 4) {
+                Text(app.name)
+                    .font(.headline)
+                    .foregroundStyle(.primary)
+                    .lineLimit(1)
+                
+                Text(app.bundleIdentifier)
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                
+                Text("Version \(app.version)")
+                    .font(.caption2)
+                    .foregroundStyle(.tertiary)
+            }
+            
+            Spacer(minLength: 4)
+            
+            if !isSelecting {
+                VStack {
+                    appRowMenu(app)
+                    runAppButton(app)
+                }
+            }
         }
+    }
+    
+    private func runAppButton(_ app: InstalledApp) -> some View {
+        Button {
+            requestGuestLoading(app)
+        } label: {
+            Image(systemName: "play")
+                .font(.system(size: 17, weight: .semibold))
+                .foregroundStyle(.secondary)
+                .frame(width: 34, height: 34)
+                .contentShape(Rectangle())
+        }
+        .disabled(isWorking)
     }
     
     private func appRowMenu(_ app: InstalledApp) -> some View {
@@ -601,38 +478,6 @@ struct ContentView: View {
         .disabled(isWorking)
     }
     
-    private func appRowActions(_ app: InstalledApp) -> some View {
-        HStack(spacing: 10) {
-            Button {
-                requestGuestLoading(app)
-            } label: {
-                Label(
-                    "Launch Guest",
-                    systemImage: "play.fill"
-                )
-                .font(.subheadline.weight(.semibold))
-                .frame(maxWidth: .infinity)
-                .frame(height: 40)
-            }
-            .buttonStyle(.borderedProminent)
-            .disabled(isWorking || launcherIsBusy)
-            
-            Button {
-                fullScreenGuestApp = app
-            } label: {
-                Label(
-                    "Direct dlopen",
-                    systemImage: "arrow.up.forward.app"
-                )
-                .font(.subheadline.weight(.medium))
-                .frame(maxWidth: .infinity)
-                .frame(height: 40)
-            }
-            .buttonStyle(.bordered)
-            .disabled(isWorking || launcherIsBusy)
-        }
-    }
-    
     // MARK: - Launcher Status
     
     private var launcherIsBusy: Bool {
@@ -647,36 +492,18 @@ struct ContentView: View {
         }
     }
     
-    private var sessionStatusColor: Color {
-        switch launcher.state {
-        case .running:
-            return .green
-        case .imageLoadedAwaitingEntryPoint:
-            return .orange
-        case .failed:
-            return .red
-        default:
-            return .secondary
+    // MARK: - Selection & Search Helpers
+    
+    private func toggleAppSelection(_ app: InstalledApp) {
+        if selectedAppIDs.contains(app.id) {
+            selectedAppIDs.remove(app.id)
+        } else {
+            selectedAppIDs.insert(app.id)
         }
     }
     
-    private var launcherStatus: String {
-        switch launcher.state {
-        case .idle:
-            return "Ready"
-        case .preparing:
-            return "Preparing Guest..."
-        case .loadingDependencies:
-            return "Loading Dependencies..."
-        case .loadingExecutable:
-            return "Loading Executable..."
-        case .imageLoadedAwaitingEntryPoint:
-            return "Image loaded; entry point not executed."
-        case .failed(let message):
-            return message
-        case .running:
-            return "Guest entry point executed."
-        }
+    private func applySearchQuery() {
+        searchText = searchDraft.trimmingCharacters(in: .whitespacesAndNewlines)
     }
     
     // MARK: - Request Guest Loading
@@ -760,7 +587,23 @@ struct ContentView: View {
         
         do {
             try store.deleteApp(app)
+            selectedAppIDs.remove(app.id)
             selectedApp = nil
+        } catch {
+            presentError(error)
+        }
+    }
+    
+    func deleteBatchSelectedApps() {
+        let targets = store.installedApps.filter { selectedAppIDs.contains($0.id) }
+        guard !targets.isEmpty else { return }
+        
+        do {
+            for app in targets {
+                try store.deleteApp(app)
+            }
+            selectedAppIDs.removeAll()
+            isSelecting = false
         } catch {
             presentError(error)
         }
@@ -795,20 +638,22 @@ private struct ContainerPresentationModifier: ViewModifier {
     
     @Binding var isImportingIPA: Bool
     @Binding var showDeleteConfirmation: Bool
+    @Binding var showBatchDeleteConfirmation: Bool
     @Binding var showResetConfirmation: Bool
-    @Binding var showImportSourceAlert: Bool
-    @Binding var quickSourceURL: String
+    @Binding var showSearchAlert: Bool
+    @Binding var searchDraft: String
     @Binding var showError: Bool
     @Binding var errorMessage: String
     @Binding var shareItem: IPAShareItem?
-    @Binding var fullScreenGuestApp: InstalledApp?
     
+    let selectedCount: Int
     let isWorking: Bool
     let accentColor: Color
-    let onSelectTab: ((ContainerRootTab) -> Void)?
     let onIPAImport: (Result<[URL], Error>) -> Void
     let onDeleteConfirmed: () -> Void
+    let onBatchDeleteConfirmed: () -> Void
     let onResetConfirmed: () -> Void
+    let onSearchConfirmed: () -> Void
     
     func body(content: Content) -> some View {
         content
@@ -834,6 +679,19 @@ private struct ContainerPresentationModifier: ViewModifier {
                 Text("This will remove the installed app from the container.")
             }
             .confirmationDialog(
+                "Delete \(selectedCount) Apps",
+                isPresented: $showBatchDeleteConfirmation,
+                titleVisibility: .visible
+            ) {
+                Button("Delete Selected", role: .destructive) {
+                    onBatchDeleteConfirmed()
+                }
+                
+                Button("Cancel", role: .cancel) {}
+            } message: {
+                Text("This will remove the selected apps from the container.")
+            }
+            .confirmationDialog(
                 "Reset App Data",
                 isPresented: $showResetConfirmation,
                 titleVisibility: .visible
@@ -846,19 +704,23 @@ private struct ContainerPresentationModifier: ViewModifier {
             } message: {
                 Text("This will erase the selected app's container data.")
             }
-            .alert("Import Source", isPresented: $showImportSourceAlert) {
-                TextField("https://example.com/apps.json", text: $quickSourceURL)
-                    .keyboardType(.URL)
+            .alert("Search Apps", isPresented: $showSearchAlert) {
+                TextField("Name or bundle ID", text: $searchDraft)
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled()
-                HStack{
-                    Button("Import") {
-                        importQuickSource()
-                    }
-                    Button("Cancel", role: .cancel) {}
+                
+                Button("Search") {
+                    onSearchConfirmed()
                 }
+                
+                Button("Clear", role: .destructive) {
+                    searchDraft = ""
+                    onSearchConfirmed()
+                }
+                
+                Button("Cancel", role: .cancel) {}
             } message: {
-                Text("Enter a JSON source URL to import, or open the Sources tab to manage saved sources.")
+                Text("Enter an app name or bundle identifier to filter.")
             }
             .alert("Error", isPresented: $showError) {
                 Button("OK", role: .cancel) {}
@@ -873,31 +735,6 @@ private struct ContainerPresentationModifier: ViewModifier {
                     workingOverlayView
                 }
             }
-            .fullScreenCover(item: $fullScreenGuestApp) { targetApp in
-                NavigationStack {
-                    GuestContainerView(app: targetApp)
-                        .toolbar {
-                            ToolbarItem(placement: .topBarLeading) {
-                                Button("Close") {
-                                    fullScreenGuestApp = nil
-                                }
-                            }
-                        }
-                }
-            }
-    }
-    
-    private func importQuickSource() {
-        let trimmed = quickSourceURL.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard let url = URL(string: trimmed),
-              let scheme = url.scheme?.lowercased(),
-              scheme == "https" || scheme == "http" else {
-            errorMessage = "Please enter a valid HTTP or HTTPS source URL."
-            showError = true
-            return
-        }
-        IPARepoSourceStore.shared.addSource(urlString: trimmed)
-        onSelectTab?(.sources)
     }
     
     private func exportSheetView(item: IPAShareItem) -> some View {

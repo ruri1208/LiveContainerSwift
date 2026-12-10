@@ -33,6 +33,14 @@ struct IPARepoSourceApp: Identifiable, Decodable {
     }
 }
 
+private enum IPARepoSourceSortOption: String, CaseIterable, Identifiable {
+    case recent = "Recently Added"
+    case nameAscending = "Name (A–Z)"
+    case urlAscending = "URL (A–Z)"
+    
+    var id: String { rawValue }
+}
+
 // MARK: - Store
 
 @MainActor
@@ -80,6 +88,11 @@ final class IPARepoSourceStore: ObservableObject {
         save()
     }
     
+    func removeSources(ids: Set<UUID>) {
+        sources.removeAll { ids.contains($0.id) }
+        save()
+    }
+    
     private func load() {
         guard let data = UserDefaults.standard.data(forKey: storageKey),
               let decoded = try? JSONDecoder().decode([IPARepoSourceRecord].self, from: data) else {
@@ -100,16 +113,49 @@ struct IPARepoSourceView: View {
     
     @ObservedObject private var repoStore = IPARepoSourceStore.shared
     
+    @State private var isSelecting = false
+    @State private var selectedSourceIDs: Set<UUID> = []
+    @State private var showBatchDeleteConfirmation = false
+    
+    @State private var showSearchAlert = false
+    @State private var searchDraft = ""
+    @State private var searchText = ""
+    @State private var sortOption: IPARepoSourceSortOption = .recent
+    
+    @State private var showAddSourceAlert = false
     @State private var newRepoURL = ""
+    
     @State private var errorMessage = ""
     @State private var showError = false
     
     private let accentColor = Color.accentColor
     
+    private var displayedSources: [IPARepoSourceRecord] {
+        let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let filtered: [IPARepoSourceRecord] = query.isEmpty
+        ? repoStore.sources
+        : repoStore.sources.filter {
+            $0.title.localizedCaseInsensitiveContains(query) ||
+            $0.urlString.localizedCaseInsensitiveContains(query)
+        }
+        
+        switch sortOption {
+        case .recent:
+            return filtered.sorted { $0.addedAt > $1.addedAt }
+        case .nameAscending:
+            return filtered.sorted {
+                $0.title.localizedCaseInsensitiveCompare($1.title) == .orderedAscending
+            }
+        case .urlAscending:
+            return filtered.sorted {
+                $0.urlString.localizedCaseInsensitiveCompare($1.urlString) == .orderedAscending
+            }
+        }
+    }
+    
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 26) {
-                addSourceSection
                 subscribedSourcesSection
             }
             .frame(maxWidth: 600)
@@ -121,7 +167,54 @@ struct IPARepoSourceView: View {
         .background(Color(uiColor: .systemGroupedBackground))
         .navigationTitle("IPA Sources")
         .navigationBarTitleDisplayMode(.large)
+        .toolbar { sourceToolbarContent }
+        .toolbarBackground(.visible, for: .navigationBar)
         .tint(accentColor)
+        .confirmationDialog(
+            "Delete \(selectedSourceIDs.count) Sources",
+            isPresented: $showBatchDeleteConfirmation,
+            titleVisibility: .visible
+        ) {
+            Button("Delete Selected", role: .destructive) {
+                deleteSelectedSources()
+            }
+            
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("This will remove the selected sources from your list.")
+        }
+        .alert("Search Sources", isPresented: $showSearchAlert) {
+            TextField("Source name or URL", text: $searchDraft)
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled()
+            
+            Button("Search") {
+                searchText = searchDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+            
+            Button("Clear", role: .destructive) {
+                searchDraft = ""
+                searchText = ""
+            }
+            
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("Enter a source name or URL to filter.")
+        }
+        .alert("Add Source", isPresented: $showAddSourceAlert) {
+            TextField("https://example.com/apps.json", text: $newRepoURL)
+                .keyboardType(.URL)
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled()
+            
+            Button("Add") {
+                subscribeSource()
+            }
+            
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("Subscribe to an AltStore / SideStore JSON source.")
+        }
         .alert("Error", isPresented: $showError) {
             Button("OK", role: .cancel) {}
         } message: {
@@ -129,42 +222,98 @@ struct IPARepoSourceView: View {
         }
     }
     
-    // MARK: - Add Source Card
+    // MARK: - Navigation Toolbar
     
-    private var addSourceSection: some View {
-        VStack(alignment: .leading, spacing: 13) {
-            sectionHeader(
-                "Add Source",
-                subtitle: "Subscribe to an AltStore / SideStore JSON source",
-                icon: "plus.circle"
-            )
-            
-            VStack(alignment: .leading, spacing: 12) {
-                TextField("https://example.com/apps.json", text: $newRepoURL)
-                    .keyboardType(.URL)
-                    .textInputAutocapitalization(.never)
-                    .autocorrectionDisabled()
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 12)
-                    .background(
-                        Color(uiColor: .systemGroupedBackground),
-                        in: RoundedRectangle(cornerRadius: 12, style: .continuous)
-                    )
-                
-                Button {
-                    subscribeSource()
-                } label: {
-                    Label("Add Source", systemImage: "globe.badge.chevron.backward")
-                        .font(.subheadline.weight(.semibold))
-                        .frame(maxWidth: .infinity)
-                }
-                .buttonStyle(.borderedProminent)
-                .controlSize(.large)
-                .disabled(newRepoURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-            }
-            .padding(17)
-            .background(cardBackground())
+    @ToolbarContentBuilder
+    private var sourceToolbarContent: some ToolbarContent {
+        ToolbarItemGroup(placement: .navigationBarLeading) {
+            multiSelectToolbarButton
+            sortToolbarMenu
         }
+        
+        ToolbarItemGroup(placement: .navigationBarTrailing) {
+            searchToolbarButton
+            if isSelecting {
+                batchDeleteToolbarButton
+            } else {
+                addSourceToolbarButton
+            }
+        }
+    }
+    
+    private var multiSelectToolbarButton: some View {
+        Button {
+            withAnimation(.easeInOut(duration: 0.2)) {
+                isSelecting.toggle()
+                if !isSelecting {
+                    selectedSourceIDs.removeAll()
+                }
+            }
+        } label: {
+            Image(systemName: isSelecting ? "checkmark.circle" : "checklist")
+                .foregroundStyle(isSelecting ? .green : .accentColor)
+                .font(.system(size: 16, weight: .semibold))
+                .frame(width: 36, height: 36)
+                .background(.thinMaterial, in: Circle())
+        }
+        .disabled(repoStore.sources.isEmpty)
+        .accessibilityLabel(isSelecting ? "Done Selecting" : "Select Sources")
+    }
+    
+    private var sortToolbarMenu: some View {
+        Menu {
+            Picker("Sort Sources", selection: $sortOption) {
+                ForEach(IPARepoSourceSortOption.allCases) { option in
+                    Text(option.rawValue).tag(option)
+                }
+            }
+        } label: {
+            Image(systemName: "arrow.up.arrow.down")
+                .font(.system(size: 16, weight: .semibold))
+                .frame(width: 36, height: 36)
+                .background(.thinMaterial, in: Circle())
+        }
+        .accessibilityLabel("Sort Sources")
+    }
+    
+    private var searchToolbarButton: some View {
+        Button {
+            searchDraft = searchText
+            showSearchAlert = true
+        } label: {
+            Image(systemName: searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "magnifyingglass" : "line.3.horizontal.decrease.circle.fill")
+                .font(.system(size: 16, weight: .semibold))
+                .frame(width: 36, height: 36)
+                .background(.thinMaterial, in: Circle())
+        }
+        .accessibilityLabel("Search Sources")
+    }
+    
+    private var addSourceToolbarButton: some View {
+        Button {
+            newRepoURL = ""
+            showAddSourceAlert = true
+        } label: {
+            Image(systemName: "plus")
+                .font(.system(size: 16, weight: .semibold))
+                .frame(width: 36, height: 36)
+                .background(.thinMaterial, in: Circle())
+        }
+        .accessibilityLabel("Add Source")
+    }
+    
+    private var batchDeleteToolbarButton: some View {
+        Button(role: .destructive) {
+            showBatchDeleteConfirmation = true
+        } label: {
+            Image(systemName: "trash")
+                .font(.system(size: 16, weight: .semibold))
+                .foregroundStyle(selectedSourceIDs.isEmpty ? Color.secondary : Color.red)
+                .frame(width: 36, height: 36)
+                .background(.thinMaterial, in: Circle())
+        }
+        .disabled(selectedSourceIDs.isEmpty)
+        .accessibilityLabel("Delete Selected Sources")
     }
     
     // MARK: - Subscribed Sources List
@@ -173,89 +322,162 @@ struct IPARepoSourceView: View {
         VStack(alignment: .leading, spacing: 13) {
             sectionHeader(
                 "Subscribed Sources",
-                subtitle: "\(repoStore.sources.count) sources saved",
+                subtitle: subscribedSourcesSubtitle,
                 icon: "globe"
             )
             
             if repoStore.sources.isEmpty {
-                VStack(spacing: 8) {
-                    Image(systemName: "tray")
-                        .font(.system(size: 26))
-                        .foregroundStyle(.secondary)
-                    
-                    Text("No Sources")
-                        .font(.subheadline.weight(.semibold))
-                    
-                    Text("Add a JSON source URL above to browse and install apps.")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .multilineTextAlignment(.center)
-                }
-                .frame(maxWidth: .infinity)
-                .padding(.vertical, 28)
-                .padding(.horizontal, 17)
-                .background(cardBackground())
+                emptySourcesCard
+            } else if displayedSources.isEmpty {
+                noMatchingSourcesCard
             } else {
                 VStack(spacing: 0) {
-                    ForEach(Array(repoStore.sources.enumerated()), id: \.element.id) { index, source in
-                        HStack(spacing: 12) {
-                            NavigationLink {
-                                IPARepoSourceAppsView(source: source)
-                            } label: {
-                                HStack(spacing: 12) {
-                                    Image(systemName: "globe")
-                                        .font(.system(size: 17, weight: .semibold))
-                                        .foregroundStyle(accentColor)
-                                        .frame(width: 38, height: 38)
-                                        .background(
-                                            accentColor.opacity(0.12),
-                                            in: RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                        )
-                                    
-                                    VStack(alignment: .leading, spacing: 2) {
-                                        Text(source.title)
-                                            .font(.subheadline.weight(.semibold))
-                                            .foregroundStyle(.primary)
-                                            .lineLimit(1)
-                                        
-                                        Text(source.urlString)
-                                            .font(.caption)
-                                            .foregroundStyle(.secondary)
-                                            .lineLimit(1)
-                                    }
-                                    
-                                    Spacer(minLength: 8)
-                                    
-                                    Image(systemName: "chevron.right")
-                                        .font(.caption.weight(.semibold))
-                                        .foregroundStyle(.tertiary)
+                    ForEach(Array(displayedSources.enumerated()), id: \.element.id) { index, source in
+                        subscribedSourceRow(source)
+                            .padding(.leading, 17)
+                            .padding(.trailing, 17)
+                            .padding(.top, 13)
+                            .padding(.bottom, 13)
+                            .contentShape(Rectangle())
+                            .onTapGesture {
+                                if isSelecting {
+                                    toggleSourceSelection(source)
                                 }
-                                .contentShape(Rectangle())
                             }
-                            .buttonStyle(.plain)
-                            
-                            Button(role: .destructive) {
-                                repoStore.removeSource(source)
-                            } label: {
-                                Image(systemName: "trash")
-                                    .font(.system(size: 14, weight: .semibold))
-                                    .foregroundStyle(.red)
-                                    .frame(width: 32, height: 32)
-                            }
-                            .buttonStyle(.plain)
-                        }
-                        .padding(.horizontal, 17)
-                        .padding(.vertical, 13)
                         
-                        if index < repoStore.sources.count - 1 {
+                        if index < displayedSources.count - 1 {
                             Divider()
-                                .padding(.leading, 67)
+                                .padding(.leading, isSelecting ? 101 : 67)
                         }
                     }
                 }
                 .background(cardBackground())
             }
         }
+    }
+    
+    private var subscribedSourcesSubtitle: String {
+        if isSelecting {
+            return "\(selectedSourceIDs.count) selected"
+        }
+        if displayedSources.count == repoStore.sources.count {
+            return "\(repoStore.sources.count) sources saved"
+        }
+        return "Showing \(displayedSources.count) of \(repoStore.sources.count) sources"
+    }
+    
+    private var emptySourcesCard: some View {
+        VStack(spacing: 8) {
+            Image(systemName: "tray")
+                .font(.system(size: 26))
+                .foregroundStyle(.secondary)
+            
+            Text("No Sources")
+                .font(.subheadline.weight(.semibold))
+            
+            Text("Tap + in the top right to subscribe to a JSON source URL.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .multilineTextAlignment(.center)
+        }
+        .frame(maxWidth: .infinity)
+        .padding(.top, 28)
+        .padding(.bottom, 28)
+        .padding(.leading, 17)
+        .padding(.trailing, 17)
+        .background(cardBackground())
+    }
+    
+    private var noMatchingSourcesCard: some View {
+        VStack(spacing: 8) {
+            Image(systemName: "magnifyingglass")
+                .font(.system(size: 26))
+                .foregroundStyle(.secondary)
+            
+            Text("No Matching Sources")
+                .font(.subheadline.weight(.semibold))
+            
+            Text("Try another source name or URL.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .multilineTextAlignment(.center)
+        }
+        .frame(maxWidth: .infinity)
+        .padding(.top, 28)
+        .padding(.bottom, 28)
+        .padding(.leading, 17)
+        .padding(.trailing, 17)
+        .background(cardBackground())
+    }
+    
+    private func subscribedSourceRow(_ source: IPARepoSourceRecord) -> some View {
+        HStack(spacing: 12) {
+            if isSelecting {
+                Image(systemName: selectedSourceIDs.contains(source.id) ? "checkmark.circle.fill" : "circle")
+                    .font(.system(size: 20, weight: .semibold))
+                    .foregroundStyle(selectedSourceIDs.contains(source.id) ? accentColor : .secondary)
+            }
+            
+            Image(systemName: "globe")
+                .font(.system(size: 17, weight: .semibold))
+                .foregroundStyle(accentColor)
+                .frame(width: 38, height: 38)
+                .background(
+                    accentColor.opacity(0.12),
+                    in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+                )
+            
+            VStack(alignment: .leading, spacing: 2) {
+                Text(source.title)
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(.primary)
+                    .lineLimit(1)
+                
+                Text(source.urlString)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+            
+            Spacer(minLength: 8)
+            
+            if !isSelecting {
+                Menu {
+                    NavigationLink(destination: IPARepoSourceAppsView(source: source)) {
+                        Label("View Source", systemImage: "arrow.up.right.square")
+                    }
+                    
+                    Button(role: .destructive) {
+                        repoStore.removeSource(source)
+                    } label: {
+                        Label("Delete Source", systemImage: "trash")
+                    }
+                } label: {
+                    Image(systemName: "ellipsis")
+                        .font(.system(size: 17, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 32, height: 32)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+            }
+        }
+    }
+    
+    // MARK: - Actions & Helpers
+    
+    private func toggleSourceSelection(_ source: IPARepoSourceRecord) {
+        if selectedSourceIDs.contains(source.id) {
+            selectedSourceIDs.remove(source.id)
+        } else {
+            selectedSourceIDs.insert(source.id)
+        }
+    }
+    
+    private func deleteSelectedSources() {
+        repoStore.removeSources(ids: selectedSourceIDs)
+        selectedSourceIDs.removeAll()
+        isSelecting = false
     }
     
     private func subscribeSource() {
@@ -292,6 +514,14 @@ struct IPARepoSourceView: View {
             }
             
             Spacer()
+            
+            if !searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                Button("Clear Search") {
+                    searchText = ""
+                    searchDraft = ""
+                }
+                .font(.caption.weight(.semibold))
+            }
         }
     }
     
