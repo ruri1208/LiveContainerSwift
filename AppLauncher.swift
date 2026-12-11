@@ -245,7 +245,8 @@ final class AppLauncher: ObservableObject {
         }
         
         if originalInfo.fileType == UInt32(MH_EXECUTE) {
-            try MachOEngine.patchExecutableForGuest(at: executableURL)
+            //try MachOEngine.patchExecutableForGuest(at: executableURL)
+            try MachOEngine.patchExecutableForGuest(at: bundleURL)
             if let signingHandler {
                 try signingHandler(bundleURL)
             } else {
@@ -305,15 +306,22 @@ final class AppLauncher: ObservableObject {
         
         let dataPath = defaults.string(forKey: pendingDataPathKey)
         let tmpPath = defaults.string(forKey: pendingTmpPathKey)
-        // Capture the real Host identity before Bundle.main is swizzled.
-        if let hostBundleID = Bundle.main.bundleIdentifier,
-           !hostBundleID.isEmpty {
+        
+        // Capture Host bundle info before Bundle.main is swizzled to the Guest bundle.
+        // Capture Host bundle info and Tweaks directory before Guest paths / Bundle.main are switched.
+        let hostBundleURL = Bundle.main.bundleURL.standardizedFileURL
+        let hostBundleIdentifier = Bundle.main.bundleIdentifier ?? ""
+        let hostTweaksDirPath = TweakStore.managerDirectory.path
+        defaults.set(hostTweaksDirPath, forKey: "com.ruri.livecontainer.hostTweaksDir")
+        
+        if !hostBundleIdentifier.isEmpty {
             defaults.set(
-                hostBundleID,
+                hostBundleIdentifier,
                 forKey: hostBundleIdentifierKey
             )
             defaults.synchronize()
         }
+        
         // Clear launch flags immediately so a failed guest launch does not boot-loop.
         defaults.removeObject(forKey: pendingBundlePathKey)
         defaults.removeObject(forKey: pendingExecutableNameKey)
@@ -409,7 +417,23 @@ final class AppLauncher: ObservableObject {
                 return false
             }
             
-           // _ = try runtime.invokeGuestEntryPoint(at: executableURL)
+            let tweakReport = TweakLoader.loadEnabledTweaks(
+                hostBundleURL: hostBundleURL,
+                hostBundleIdentifier: hostBundleIdentifier
+            )
+            
+            for fileName in tweakReport.loaded {
+                NSLog("[TweakLoader] Loaded: %@", fileName)
+            }
+            
+            for failure in tweakReport.failures {
+                NSLog(
+                    "[TweakLoader] Failed: %@ - %@",
+                    failure.fileName,
+                    failure.message
+                )
+            }
+            
             MainActor.assumeIsolated {
                 LaunchDiagnosticsStore.shared.recordGuestLaunch(
                     bundleURL: bundleURL,
@@ -419,6 +443,7 @@ final class AppLauncher: ObservableObject {
                     Self.returnToHostFromGuest()
                 }
             }
+            
             _ = try runtime.invokeGuestEntryPoint(at: executableURL)
             return true
         } catch {
@@ -498,8 +523,8 @@ final class AppLauncher: ObservableObject {
                     throw AppLauncherError.signingRequired
                 }
                 onProgress?("Patching Guest executable...")
-                try MachOEngine.patchExecutableForGuest(at: executableURL)
-                
+              //  try MachOEngine.patchExecutableForGuest(at: executableURL)
+                try MachOEngine.patchExecutableForGuest(at: bundleURL)
                 onProgress?("Signing patched Guest application...")
                 try await signingHandler(bundleURL)
             } else if originalInfo.fileType != UInt32(MH_DYLIB) &&

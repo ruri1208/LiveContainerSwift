@@ -92,7 +92,56 @@ enum SigningEngine {
     
     private static let profileManager =
     ProvisioningProfileManager.shared
+    // MARK: - Tweak Signing
     
+    static func signTweak(
+        at tweakURL: URL,
+        hostBundleURL: URL,
+        hostBundleIdentifier: String
+    ) throws {
+        
+        guard FileManager.default.fileExists(
+            atPath: tweakURL.path
+        ) else {
+            throw SigningEngineError.fileOperationFailed(
+                "Tweak file does not exist: \(tweakURL.lastPathComponent)"
+            )
+        }
+        
+        guard isMachOFile(tweakURL) else {
+            throw SigningEngineError.signingFailed(
+                "The selected Tweak is not a supported Mach-O file."
+            )
+        }
+        
+        let password = try credentialManager.loadStoredPassword()
+        
+        // Tweak 專用：明確使用 Host 的 Bundle 資訊。
+        let identity = try loadTweakSigningIdentity(
+            password: password,
+            hostBundleURL: hostBundleURL,
+            hostBundleIdentifier: hostBundleIdentifier
+        )
+        
+        let parameters = try makeSigningParameters(
+            identity: identity,
+            identifier: hostBundleIdentifier,
+            entitlements: nil
+        )
+        
+        let spi = try SecurityCodeSigningSPI.load()
+        
+        let signer = try spi.createSigner(
+            parameters: parameters as CFDictionary
+        )
+        
+        try signSingleFile(
+            tweakURL,
+            signer: signer,
+            appleIntermediateDERData: AppleCertificates.wwdrG3DERData,
+            
+        )
+    }
     // MARK: Main Executable
     
     private static func mainExecutableURL(
@@ -263,7 +312,80 @@ enum SigningEngine {
             profile: profile
         )
     }
+    // MARK: Tweak Container Signing Context
     
+    private static func loadTweakSigningIdentity(
+        password: String,
+        hostBundleURL: URL,
+        hostBundleIdentifier: String
+    ) throws -> SecIdentity {
+        
+        guard !hostBundleIdentifier.isEmpty else {
+            throw SigningEngineError.profileValidationFailed(
+                "Host Bundle ID is unavailable."
+            )
+        }
+        
+        // 使用 Host URL，不讀取可能已被 Swizzle 的 Bundle.main。
+        
+        let profileURL = hostBundleURL
+            .appendingPathComponent("embedded.mobileprovision")
+        
+        guard FileManager.default.fileExists(
+            atPath: profileURL.path
+        ) else {
+            throw SigningEngineError.profileUnavailable(
+                "Host embedded.mobileprovision was not found."
+            )
+        }
+        
+        let profile: ProvisioningProfile
+        
+        do {
+            profile = try profileManager.load(
+                from: profileURL
+            )
+        } catch {
+            throw SigningEngineError.profileUnavailable(
+                error.localizedDescription
+            )
+        }
+        
+        let identity = try importStoredIdentity(
+            password: password
+        )
+        
+        let signingCertificate = try certificate(
+            from: identity
+        )
+        
+        let certificateData = SecCertificateCopyData(
+            signingCertificate
+        ) as Data
+        
+        let validation: ProvisioningProfileValidation
+        
+        do {
+            validation = try profileManager.validate(
+                profile: profile,
+                bundleIdentifier: hostBundleIdentifier,
+                signingCertificate: certificateData,
+                deviceUDID: nil
+            )
+        } catch {
+            throw SigningEngineError.profileValidationFailed(
+                error.localizedDescription
+            )
+        }
+        
+        guard validation.canSign else {
+            throw SigningEngineError.profileValidationFailed(
+                "The Host provisioning profile does not authorize this signing identity."
+            )
+        }
+        
+        return identity
+    }
     // MARK: Guest Entitlements
     
     private static func containerEntitlements(
@@ -698,7 +820,8 @@ enum SigningEngine {
     private static func signSingleFile(
         _ fileURL: URL,
         signer: CFTypeRef,
-        appleIntermediateDERData: Data?
+        appleIntermediateDERData: Data?,
+        verifyAfterSigning: Bool = false
     ) throws {
         
         let fileManager = FileManager.default
@@ -738,7 +861,13 @@ enum SigningEngine {
             signer: signer,
             appleIntermediateDERData: appleIntermediateDERData
         )
-        
+        if verifyAfterSigning {
+            try verifySignature(
+                at: temporaryFile,
+                flags: SecurityCodeSigningSPI.load()
+                    .allArchitecturesVerificationFlags
+            )
+        }
         // Replace the original file only after signing succeeds.
         
         let result = temporaryFile.withUnsafeFileSystemRepresentation {

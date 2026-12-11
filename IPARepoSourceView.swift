@@ -453,7 +453,7 @@ struct IPARepoSourceView: View {
                         Label("Delete Source", systemImage: "trash")
                     }
                 } label: {
-                    Image(systemName: "ellipsis")
+                    Image(systemName: "ellipsis.circle")
                         .font(.system(size: 17, weight: .semibold))
                         .foregroundStyle(.secondary)
                         .frame(width: 32, height: 32)

@@ -38,13 +38,23 @@ final class CertificateVault {
     
     static let shared = CertificateVault()
     
+    private static let hostBundleIdentifierKey = "com.ruri.livecontainer.hostBundleIdentifier"
+    
     private let service: String
     
     private let identityAccount = "container-signing-identity"
     private let passwordAccount = "container-signing-password"
     
     private init() {
-        service = Bundle.main.bundleIdentifier
+        let resolvedBundleID: String?
+        if let savedHostID = UserDefaults.standard.string(forKey: Self.hostBundleIdentifierKey),
+           !savedHostID.isEmpty {
+            resolvedBundleID = savedHostID
+        } else {
+            resolvedBundleID = Bundle.main.bundleIdentifier
+        }
+        
+        service = resolvedBundleID
             .map { "\($0).signing-identity" }
         ?? "IPAContainer.signing-identity"
     }

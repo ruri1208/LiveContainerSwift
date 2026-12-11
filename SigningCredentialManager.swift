@@ -166,18 +166,10 @@ final class SigningCredentialManager {
         )
         
         guard result.canSign,
-              let identity = result.identity else {
+              result.identity != nil else {
             throw SigningCredentialError.privateKeyUnavailable
         }
         
-        let profile = try loadContainerProfile()
-        
-        _ = try validateIdentity(
-            identity,
-            profile: profile
-        )
-        
-        // Store the encrypted P12 and password separately.
         try certificateVault.save(p12Data: data)
         try certificateVault.savePassword(password)
         
@@ -195,7 +187,16 @@ final class SigningCredentialManager {
     func loadStoredPassword() throws -> String {
         try certificateVault.loadPassword()
     }
+    // MARK: Load Stored Certificate Result
     
+    func loadStoredCertificateResult() throws -> P12ImportResult {
+        let p12Data = try loadPKCS12()
+        let password = try loadStoredPassword()
+        return try certificateManager.importPKCS12(
+            data: p12Data,
+            password: password
+        )
+    }
     // MARK: Delete Identity and Password
     
     func deletePKCS12() throws {

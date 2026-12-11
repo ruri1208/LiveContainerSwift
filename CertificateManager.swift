@@ -20,6 +20,8 @@ struct P12ImportResult {
     let subjectName: String
     let canSign: Bool
     let importWarning: String?
+    let expirationDate: Date?
+    let teamID: String?
     
     var certificateID: String? {
         Self.extractAppleID(from: subjectName)
@@ -251,6 +253,10 @@ final class CertificateManager {
         SecCertificateCopySubjectSummary(certificate)
         as String? ?? "Unknown Certificate"
         
+        let certWrapper = LCCertWrapper(certificate: certificate)
+        let expirationDate = certWrapper.notValidAfter
+        let teamID = certWrapper.organizationalUnit
+        
         _ = privateKey
         
         return P12ImportResult(
@@ -258,7 +264,9 @@ final class CertificateManager {
             identity: identity,
             subjectName: subjectName,
             canSign: true,
-            importWarning: warning
+            importWarning: warning,
+            expirationDate: expirationDate,
+            teamID: teamID
         )
     }
 }

@@ -16,7 +16,7 @@ private struct GuestStorageEntry: Identifiable {
 struct StorageManageView: View {
     
     @ObservedObject private var store = ContainerStore.shared
-    
+    @ObservedObject private var tweakStore = TweakStore.shared
     @State private var entries: [GuestStorageEntry] = []
     @State private var isLoading = false
     
@@ -25,11 +25,27 @@ struct StorageManageView: View {
     private var totalGuestBytes: Int64 {
         entries.reduce(0) { $0 + $1.summary.totalBytes }
     }
-    
+    private var totalTweakBytes: Int64 {
+        tweakStore.tweaks.reduce(Int64(0)) { total, tweak in
+            let fileURL = TweakStore.fileURL(for: tweak)
+            
+            guard
+                let attributes = try? FileManager.default.attributesOfItem(
+                    atPath: fileURL.path
+                ),
+                let fileSize = attributes[.size] as? NSNumber
+            else {
+                return total
+            }
+            
+            return total + fileSize.int64Value
+        }
+    }
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 26) {
-                overviewSection
+                guestAppSummarySection
+                tweakSummarySection
                 guestAppsListSection
             }
             .frame(maxWidth: 600)
@@ -52,19 +68,19 @@ struct StorageManageView: View {
     
     // MARK: - Overview Section
     
-    private var overviewSection: some View {
+    private var guestAppSummarySection: some View {
         VStack(alignment: .leading, spacing: 13) {
             sectionHeader(
                 "Guest Apps Summary",
                 subtitle: "Total sandbox footprint across installed guest apps",
-                icon: "internaldrive"
+                icon: "square.stack.3d.up"
             )
             
-            HStack(spacing: 14) {
+            HStack {
                 summaryMetric(
                     title: "Guest Apps",
                     value: "\(store.installedApps.count)",
-                    icon: "square.stack.3d.up"
+                    icon: "square.stack.3d.up.fill"
                 )
                 
                 Divider()
@@ -76,6 +92,37 @@ struct StorageManageView: View {
                     ? "Calculating..."
                     : LaunchDiagnosticsStore.formattedByteCount(totalGuestBytes),
                     icon: "externaldrive.fill"
+                )
+            }
+            .padding(17)
+            .background(cardBackground())
+        }
+    }
+    
+    private var tweakSummarySection: some View {
+        VStack(alignment: .leading, spacing: 13) {
+            sectionHeader(
+                "Tweaks Summary",
+                subtitle: "Total storage used by imported Tweaks",
+                icon: "puzzlepiece.extension"
+            )
+            
+            HStack {
+                summaryMetric(
+                    title: "Tweaks",
+                    value: "\(tweakStore.tweaks.count)",
+                    icon: "puzzlepiece.extension.fill"
+                )
+                
+                Divider()
+                    .frame(height: 44)
+                
+                summaryMetric(
+                    title: "Total Used",
+                    value: isLoading
+                    ? "Calculating..."
+                    : LaunchDiagnosticsStore.formattedByteCount(totalTweakBytes),
+                    icon: "internaldrive.fill"
                 )
             }
             .padding(17)
@@ -362,7 +409,7 @@ private struct GuestSandboxDetailView: View {
                 Divider().padding(.leading, 56)
                 folderRow(name: "Library", bytes: summary.libraryBytes, icon: "books.vertical.fill")
                 Divider().padding(.leading, 56)
-                folderRow(name: "Library/Caches", bytes: summary.cachesBytes, icon: "internaldrive")
+                folderRow(name: "Library/Caches", bytes: summary.cachesBytes, icon: "internaldrive.fill")
                 Divider().padding(.leading, 56)
                 folderRow(name: "tmp", bytes: summary.tmpBytes, icon: "clock.arrow.circlepath")
             }

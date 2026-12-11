@@ -186,6 +186,166 @@ private struct MachOSlice {
 
 enum MachOEngine {
     
+    // MARK: - Guest Embedded Dylib Dependency Paths
+    
+    private static func patchEmbeddedDylibPaths(
+        at machoURL: URL,
+        bundleURL: URL
+    ) throws {
+        var data: Data
+        
+        do {
+            data = try Data(contentsOf: machoURL)
+        } catch {
+            throw MachOEngineError.unreadableFile(machoURL.path)
+        }
+        
+        let slices = try selectARM64Slices(in: data)
+        var modified = false
+        
+        for slice in slices {
+            let header = try parseHeader(data, slice: slice)
+            let commands = try loadCommands(
+                data,
+                slice: slice,
+                header: header
+            )
+            
+            for command in commands {
+                let isDylibCommand: Bool
+                
+                switch command.command {
+                case MachOConstants.lcLoadDylib,
+                    MachOConstants.lcLoadWeakDylib,
+                    MachOConstants.lcReexportDylib,
+                    MachOConstants.lcLoadUpwardDylib,
+                    MachOConstants.lcLazyLoadDylib:
+                    isDylibCommand = true
+                    
+                default:
+                    isDylibCommand = false
+                }
+                
+                let isRPath = command.command == MachOConstants.lcRPath
+                
+                guard isDylibCommand else {
+                    continue
+                }
+                
+                guard command.size >= 12 else {
+                    throw MachOEngineError.invalidLoadCommand
+                }
+                
+                let nameOffset = Int(
+                    readUInt32(data, at: command.offset + 8)
+                )
+                
+                guard nameOffset >= 12,
+                      nameOffset < command.size else {
+                    throw MachOEngineError.invalidLoadCommand
+                }
+                
+                let stringOffset = command.offset + nameOffset
+                let capacity = command.size - nameOffset
+                
+                let oldPath = try readCString(
+                    data,
+                    offset: stringOffset,
+                    maximumLength: capacity
+                )
+                
+                guard oldPath.hasPrefix("@executable_path/") else {
+                    continue
+                }
+                
+                let suffix = String(
+                    oldPath.dropFirst("@executable_path/".count)
+                )
+                
+                let targetURL = bundleURL
+                    .appendingPathComponent(suffix)
+                    .standardizedFileURL
+                
+                let rootPath = bundleURL.standardizedFileURL.path
+                let targetPath = targetURL.path
+                
+                // Only rewrite paths that resolve inside this Guest bundle.
+                guard targetPath.hasPrefix(rootPath + "/"),
+                      FileManager.default.fileExists(atPath: targetPath) else {
+                    continue
+                }
+                
+                let relative = relativePath(
+                    from: machoURL.deletingLastPathComponent(),
+                    to: targetURL
+                )
+                
+                let newPath = "@loader_path/" + relative
+                let newBytes = Array(newPath.utf8)
+                
+                // Mach-O load command 必須容納完整路徑及結尾 null。
+                guard newBytes.count + 1 <= capacity else {
+                    throw MachOEngineError.patchFailed(
+                        "Insufficient load-command space for absolute dependency path: \(oldPath)"
+                    )
+                }
+                
+                var replacement = Data(newBytes)
+                replacement.append(0)
+                
+                if replacement.count < capacity {
+                    replacement.append(
+                        Data(repeating: 0, count: capacity - replacement.count)
+                    )
+                }
+                
+                data.replaceSubrange(
+                    stringOffset..<(stringOffset + capacity),
+                    with: replacement
+                )
+                
+                modified = true
+            }
+        }
+        
+        guard modified else {
+            return
+        }
+        
+        do {
+            try data.write(to: machoURL, options: .atomic)
+        } catch {
+            throw MachOEngineError.patchFailed(
+                error.localizedDescription
+            )
+        }
+    }
+    
+    private static func relativePath(
+        from directoryURL: URL,
+        to targetURL: URL
+    ) -> String {
+        let from = directoryURL.standardizedFileURL.pathComponents
+        let to = targetURL.standardizedFileURL.pathComponents
+        
+        var commonCount = 0
+        
+        while commonCount < from.count,
+              commonCount < to.count,
+              from[commonCount] == to[commonCount] {
+            commonCount += 1
+        }
+        
+        let upward = Array(
+            repeating: "..",
+            count: from.count - commonCount
+        )
+        
+        let downward = Array(to.dropFirst(commonCount))
+        
+        return (upward + downward).joined(separator: "/")
+    }
+
     // MARK: Public Reading API
     
     static func read(
@@ -323,6 +483,13 @@ enum MachOEngine {
             return
         }
         
+        // Direct executable path.
+        // Repair Guest-internal dependencies before patching the executable.
+        try patchEmbeddedDylibPaths(
+            at: url,
+            bundleURL: url.deletingLastPathComponent()
+        )
+        
         var data: Data
         
         do {
@@ -378,6 +545,13 @@ enum MachOEngine {
             guard isMachOFile(at: fileURL) else {
                 continue
             }
+            
+            // Repair Guest-internal @executable_path dependencies
+            // before changing the executable's Mach-O file type.
+            try patchEmbeddedDylibPaths(
+                at: fileURL,
+                bundleURL: bundleURL
+            )
             
             let info = try read(from: fileURL)
             

@@ -76,7 +76,7 @@ final class GuestReturnOverlayView: UIView {
     @objc private func handleTap() {
         guard !didDrag, !isReturning else { return }
         isReturning = true
-       
+        
         onReturnToHost()
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
             self.isReturning = false
@@ -84,6 +84,7 @@ final class GuestReturnOverlayView: UIView {
         }
     }
 }
+
 private final class PassthroughReturnWindow: UIWindow {
     var overlayView: UIView?
     
@@ -104,7 +105,6 @@ enum GuestReturnController {
     private static var retryTimer: Timer?
     private static var lastLoggedStatus = ""
     
-    
     static func attachWhenReady(onReturnToHost: @escaping () -> Void) {
         onReturnHandler = onReturnToHost
         DispatchQueue.main.async {
@@ -124,7 +124,7 @@ enum GuestReturnController {
                         forName: name,
                         object: nil,
                         queue: .main
-                    ) { note in
+                    ) { _ in
                         attachOverlay()
                     }
                 }
@@ -174,40 +174,7 @@ enum GuestReturnController {
         return view
     }
     
-    private static func attachOverlay() {
-        guard let onReturnHandler else { return }
-        let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
-        guard let scene = activeScene() else {
-            
-            return
-        }
-        
-        let bounds = scene.coordinateSpace.bounds
-        let safeTop = scene.windows.first?.safeAreaInsets.top ?? 50
-        let defaultCenter = CGPoint(
-            x: bounds.minX + 46,
-            y: bounds.minY + max(safeTop + 36, 90)
-        )
-        let view = ensureOverlayView(
-            defaultCenter: defaultCenter,
-            onReturn: onReturnHandler
-        )
-        view.isHidden = false
-        view.alpha = 1
-        view.layer.zPosition = .greatestFiniteMagnitude
-        
-        if let targetWindow = scene.windows.first(where: {
-            !$0.isHidden && $0.alpha > 0.01 && !($0 is PassthroughReturnWindow)
-        }) {
-            if view.superview !== targetWindow {
-                view.removeFromSuperview()
-                targetWindow.addSubview(view)
-            }
-            targetWindow.bringSubviewToFront(view)
-            
-            return
-        }
-        
+    private static func ensurePassthroughWindow(in scene: UIWindowScene, bounds: CGRect) -> PassthroughReturnWindow {
         let window: PassthroughReturnWindow
         if let existing = returnWindow {
             window = existing
@@ -225,17 +192,50 @@ enum GuestReturnController {
             vc.view.backgroundColor = .clear
             vc.view.frame = bounds
             created.rootViewController = vc
-            created.overlayView = view
             
             returnWindow = created
             window = created
         }
-        
         window.frame = bounds
         window.rootViewController?.view.frame = bounds
         window.isHidden = false
         window.makeKeyAndVisible()
+        return window
+    }
+    
+    private static func attachOverlay() {
+        guard let onReturnHandler else { return }
+        guard let scene = activeScene() else {
+            return
+        }
         
+        let bounds = scene.coordinateSpace.bounds
+        let safeTop = scene.windows.first?.safeAreaInsets.top ?? 50
+        let defaultReturnCenter = CGPoint(
+            x: bounds.minX + 46,
+            y: bounds.minY + max(safeTop + 36, 90)
+        )
+        let view = ensureOverlayView(
+            defaultCenter: defaultReturnCenter,
+            onReturn: onReturnHandler
+        )
+        
+        view.isHidden = false
+        view.alpha = 1
+        view.layer.zPosition = .greatestFiniteMagnitude
+        
+        if let targetWindow = scene.windows.first(where: {
+            !$0.isHidden && $0.alpha > 0.01 && !($0 is PassthroughReturnWindow)
+        }) {
+            if view.superview !== targetWindow {
+                view.removeFromSuperview()
+                targetWindow.addSubview(view)
+            }
+            targetWindow.bringSubviewToFront(view)
+            return
+        }
+        
+        let window = ensurePassthroughWindow(in: scene, bounds: bounds)
         if let rootView = window.rootViewController?.view {
             if view.superview !== rootView {
                 view.removeFromSuperview()
@@ -245,6 +245,5 @@ enum GuestReturnController {
         }
         window.overlayView = view
         window.bringSubviewToFront(view)
-       
     }
 }

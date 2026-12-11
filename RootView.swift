@@ -10,6 +10,7 @@ import SwiftUI
 enum ContainerRootTab: String, CaseIterable, Identifiable {
     case container
     case sources
+    case tweaks
     case storage
     case signing
     case settings
@@ -22,6 +23,8 @@ enum ContainerRootTab: String, CaseIterable, Identifiable {
             return "Container"
         case .sources:
             return "Sources"
+        case .tweaks:
+            return "Tweaks"
         case .storage:
             return "Storage"
         case .signing:
@@ -37,6 +40,8 @@ enum ContainerRootTab: String, CaseIterable, Identifiable {
             return "square.stack.3d.up.fill"
         case .sources:
             return "globe"
+        case .tweaks:
+            return "puzzlepiece.extension"
         case .storage:
             return "internaldrive"
         case .signing:
@@ -66,7 +71,10 @@ struct RootView: View {
                         NavigationStack {
                             IPARepoSourceView()
                         }
-                        
+                    case .tweaks:
+                        NavigationStack {
+                            TweakManagerView()
+                        }
                     case .storage:
                         NavigationStack {
                             StorageManageView()

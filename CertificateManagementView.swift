@@ -509,28 +509,22 @@ struct CertificateManagementView: View {
                 guard !data.isEmpty else {
                     throw CertificateImportError.emptyFile
                 }
-                
-                let imported = try CertificateManager.shared.importPKCS12(
+                let imported = try credentialManager.importPKCS12(
                     data: data,
                     password: activePassword
-                )
-                
-                let resolvedTeamID = extractTeamID(
-                    from: profileInfo?.applicationIdentifier,
-                    fallback: profileInfo?.teamID
                 )
                 
                 certificateInfo = CertificateDisplayInfo(
                     summary: imported.subjectName,
                     isValid: imported.canSign,
                     canSign: imported.canSign,
-                    expirationDate: profileInfo?.expirationDate,
-                    teamID: resolvedTeamID,
+                    expirationDate: imported.expirationDate,
+                    teamID: imported.teamID,
                     certificateID: imported.certificateID
                 )
                 
-                refreshCertificate()
                 runAutomaticValidation()
+                
             } catch {
                 errorMessage = error.localizedDescription
                 runAutomaticValidation()
@@ -547,14 +541,26 @@ struct CertificateManagementView: View {
             let exists = try credentialManager.hasSigningIdentity()
             if !exists {
                 certificateInfo = nil
+                return
+            }
+            
+            if let imported = try? credentialManager.loadStoredCertificateResult() {
+                certificateInfo = CertificateDisplayInfo(
+                    summary: imported.subjectName,
+                    isValid: imported.canSign,
+                    canSign: imported.canSign,
+                    expirationDate: imported.expirationDate,
+                    teamID: imported.teamID,
+                    certificateID: imported.certificateID
+                )
             } else if certificateInfo == nil {
                 certificateInfo = CertificateDisplayInfo(
                     summary: "Stored Signing Identity",
                     isValid: true,
                     canSign: true,
-                    expirationDate: profileInfo?.expirationDate,
-                    teamID: profileInfo?.teamID,
-                    certificateID: profileInfo?.certificateID
+                    expirationDate: nil,
+                    teamID: nil,
+                    certificateID: nil
                 )
             }
         } catch {
@@ -566,6 +572,7 @@ struct CertificateManagementView: View {
     private func deleteSigningIdentity() {
         do {
             try credentialManager.deletePKCS12()
+            try CertificateVault.shared.deleteAll()
             certificateInfo = nil
             activePassword = ""
             errorMessage = nil
