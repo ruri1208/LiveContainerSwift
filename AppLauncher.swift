@@ -364,6 +364,12 @@ final class AppLauncher: ObservableObject {
                 tmpPath: tmpPath
             )
             
+            // Install Guest File Picker compatibility hooks before Bundle.main
+            // is switched and before Guest executable loading.
+            if defaults.bool(forKey: "com.ruri.livecontainer.fixFilePicker") {
+                GuestFilePickerFix.install()
+            }
+            
             GuestBundleEnvironment.switchMainBundle(to: bundleURL)
             
             let armedAtEntry: Bool = MainActor.assumeIsolated {
