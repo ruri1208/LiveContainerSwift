@@ -1,147 +1,161 @@
-
 # LiveContainerSwift
 
-A lightweight, Swift-based iOS app container inspired by LiveContainer.
+A lightweight iOS IPA container built with SwiftUI.
 
-LiveContainerSwift allows users to import, manage, sign, and load guest iOS applications inside a container app without installing each guest app as a standalone application.
+[English](#english) · [繁體中文](#繁體中文) · [简体中文](#简体中文) · [日本語](#日本語)
 
-Built with Swift and SwiftUI, with a focus on simplicity, lightweight architecture, and native iOS integration.
+---
 
-## Features
+## English
 
-- **IPA Import** — Import and manage IPA files directly.
-- **Guest App Management** — Install, delete, reset, and export guest applications.
-- **On-Device Signing** — Sign guest applications using an imported P12 signing identity.
-- **Keychain Storage** — Securely store signing credentials.
-- **Provisioning Profile Support** — Use the container application's embedded provisioning profile.
-- **Guest Runtime** — Load and execute guest application code inside the container.
-- **Direct Loading** — Support direct guest executable loading.
-- **iPhone & iPad Support** — Designed for both iOS and iPadOS.
-- **SwiftUI Interface** — Native interface built with SwiftUI.
+LiveContainerSwift is an iOS IPA container that allows users to import, sign, manage, and launch guest applications directly on their devices.
 
-## Screenshots
+### Features
 
-https://github.com/user-attachments/assets/5d2aa7de-638a-48e3-84af-2deafc36b757
+- Import and manage IPA applications.
+- Sign applications using P12 certificates.
+- Securely store signing credentials in iOS Keychain.
+- Use the container's embedded provisioning profile.
+- Launch guest applications directly.
+- Dynamically load and manage external tweaks.
+- Modern SwiftUI interface.
+- Supports iPhone and iPad.
 
-https://github.com/user-attachments/assets/52d675db-a4fa-49f8-a3ed-bcef28ce0853
+### Requirements
 
-## Project Goals
-
-LiveContainerSwift is a lightweight alternative inspired by the original LiveContainer project.
-
-The main goals are:
-
-- Keep the project simple and lightweight.
-- Prefer native Swift implementations.
-- Avoid unnecessary dependencies.
-- Maintain a clean and understandable project structure.
-- Focus on essential app container functionality.
-
-## Limitations
-
-LiveContainerSwift is still under development.
-
-Current limitations include:
-
-- Multitasking is not supported.
-- Only one guest application session can run at a time.
-- Not all iOS applications are guaranteed to work.
-- App extensions and certain application-specific capabilities may not be supported.
-- Compatibility may vary depending on the guest application and iOS version.
-
-## Requirements
-
-- Xcode
-- Swift
 - iOS / iPadOS
-- A valid signing identity and provisioning profile for the container application
-- Apple's Swift ASN.1 package (`swift-asn1`)
+- Xcode and Swift
+- SwiftASN1
+- Valid signing certificate and provisioning profile
 
-## Required Dependency
+### Limitations
 
-**Important: LiveContainerSwift requires Apple's `swift-asn1` package to compile.**
+- Only one guest app session at a time.
+- Not all applications or extensions are supported.
+- Tweak compatibility depends on the target application.
 
-You must manually add this dependency in Xcode before building the project.
+### Credits
 
-If the `SwiftASN1` package product is missing, the project will fail to compile.
+- [LiveContainer](https://github.com/LiveContainer/LiveContainer)
+- [SwiftASN1](https://github.com/apple/swift-asn1)
 
-Package repository:
+### License
 
-https://github.com/apple/swift-asn1
+[AGPL-3.0](LICENSE)
 
-### Adding SwiftASN1 in Xcode
+---
 
-1. Download the LiveContainerSwift source code from this repository.
-2. Extract the downloaded source code.
-3. Open the `.swiftpm` project in Xcode.
-4. In Xcode, select **File → Add Package Dependencies**.
-5. Enter the following package URL:
+## 繁體中文
 
-   `https://github.com/apple/swift-asn1.git`
+LiveContainerSwift 是一款使用 SwiftUI 開發的 iOS IPA 容器，可直接在裝置上匯入、簽署、管理及啟動 Guest App。
 
-6. Select a suitable package version.
-7. Add the **SwiftASN1** product to the application target.
-8. Wait for Xcode to resolve the package dependency.
+### 功能
 
-After completing these steps, the project should be ready to build.
+- 匯入及管理 IPA 應用程式。
+- 使用 P12 憑證簽署應用程式。
+- 透過 iOS Keychain 安全儲存簽署憑證。
+- 使用容器內嵌的 Provisioning Profile。
+- 直接啟動 Guest App。
+- 動態載入及管理外部 Tweak。
+- 現代化 SwiftUI 介面。
+- 支援 iPhone 與 iPad。
 
-For more information, see Apple's official documentation:
+### 系統需求
 
-https://developer.apple.com/documentation/xcode/adding-package-dependencies-to-your-app
+- iOS / iPadOS
+- Xcode 與 Swift
+- SwiftASN1
+- 有效的簽署憑證及 Provisioning Profile
 
-## Building
+### 限制
 
-1. Download or clone this repository.
-2. Open the `.swiftpm` project directly in Xcode.
-3. Add the required `swift-asn1` package dependency.
-4. Select the **SwiftASN1** product for the application target.
-5. Configure your Apple Developer Team and code signing settings.
-6. Ensure the container application has a valid signing identity and provisioning profile.
-7. Select a supported iPhone or iPad device.
-8. Build and run the project.
+- 同一時間僅支援一個 Guest App 工作階段。
+- 不保證所有應用程式及 Extension 都能正常運作。
+- Tweak 相容性取決於目標應用程式。
 
-Additional configuration may be required depending on your signing environment.
+### 致謝
 
-## Credits
+- [LiveContainer](https://github.com/LiveContainer/LiveContainer)
+- [SwiftASN1](https://github.com/apple/swift-asn1)
 
-#### LiveContainer
+### 授權
 
-This project is inspired by and builds upon ideas and source code from the original LiveContainer project.
+[AGPL-3.0](LICENSE)
 
-Special thanks to the **LiveContainer Team** and all contributors for their original work, research, development, and contributions to the open-source community.
+---
 
-LiveContainer has made this project possible.
+## 简体中文
 
-If you find this project useful or interesting, please consider visiting the original repository and showing your appreciation to the LiveContainer Team.
+LiveContainerSwift 是一款使用 SwiftUI 开发的 iOS IPA 容器，可直接在设备上导入、签名、管理和启动 Guest App。
 
-Original project:
+### 功能
 
-https://github.com/LiveContainer/LiveContainer
+- 导入和管理 IPA 应用程序。
+- 使用 P12 证书签名应用程序。
+- 通过 iOS Keychain 安全保存签名凭证。
+- 使用容器内嵌的 Provisioning Profile。
+- 直接启动 Guest App。
+- 动态加载和管理外部 Tweak。
+- 现代化 SwiftUI 界面。
+- 支持 iPhone 和 iPad。
 
-All applicable original copyright notices and license terms are retained.
+### 系统要求
 
-## Third-Party Dependencies
+- iOS / iPadOS
+- Xcode 和 Swift
+- SwiftASN1
+- 有效的签名证书及 Provisioning Profile
 
-- [swift-asn1](https://github.com/apple/swift-asn1) — Apple's Swift implementation of ASN.1. Licensed under Apache-2.0.
+### 限制
 
-Special thanks to Apple and the Swift community for maintaining this package.
+- 同一时间仅支持一个 Guest App 会话。
+- 不保证所有应用程序及 Extension 都能正常运行。
+- Tweak 兼容性取决于目标应用程序。
 
-## License
+### 致谢
 
-This project is licensed under the **GNU Affero General Public License v3.0 (AGPL-3.0)**.
+- [LiveContainer](https://github.com/LiveContainer/LiveContainer)
+- [SwiftASN1](https://github.com/apple/swift-asn1)
 
-See the [LICENSE](LICENSE) file for the full license text.
+### 许可证
 
-Modifications and derivative works must comply with the applicable license terms.
+[AGPL-3.0](LICENSE)
 
-## Disclaimer
+---
 
-LiveContainerSwift is an independent community project.
+## 日本語
 
-It is not affiliated with, endorsed by, or officially associated with the LiveContainer Team.
+LiveContainerSwift は SwiftUI で開発された iOS IPA コンテナです。デバイス上で Guest App のインポート、署名、管理、起動ができます。
 
-This project is provided as-is, without any warranty. Use it at your own risk.
+### 機能
 
+- IPA アプリのインポートと管理。
+- P12 証明書によるアプリの署名。
+- iOS Keychain による署名資格情報の安全な保存。
+- コンテナに組み込まれた Provisioning Profile の使用。
+- Guest App の直接起動。
+- 外部 Tweak の動的読み込みと管理。
+- モダンな SwiftUI インターフェース。
+- iPhone と iPad に対応。
 
+### 必要環境
 
+- iOS / iPadOS
+- Xcode と Swift
+- SwiftASN1
+- 有効な署名証明書と Provisioning Profile
 
+### 制限事項
+
+- 同時に実行できる Guest App セッションは 1 つです。
+- すべてのアプリや Extension の動作を保証するものではありません。
+- Tweak の互換性は対象アプリに依存します。
+
+### クレジット
+
+- [LiveContainer](https://github.com/LiveContainer/LiveContainer)
+- [SwiftASN1](https://github.com/apple/swift-asn1)
+
+### ライセンス
+
+[AGPL-3.0](LICENSE)
