@@ -49,56 +49,65 @@ final class TweakStore: ObservableObject {
     
     private init() {
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-        createDirectories()
+        
+        try? createDirectories()
         load()
     }
     
     // MARK: - Paths
     
     nonisolated static var managerDirectory: URL {
-        if let savedHostDir = UserDefaults.standard.string(forKey: "com.ruri.livecontainer.hostTweaksDir"),
+        
+        if let savedHostDir = UserDefaults.standard.string(
+            forKey: "com.ruri.livecontainer.hostTweaksDir"
+        ),
            !savedHostDir.isEmpty {
-            return URL(fileURLWithPath: savedHostDir, isDirectory: true)
+            
+            return URL(
+                fileURLWithPath: savedHostDir,
+                isDirectory: true
+            ).standardizedFileURL
         }
         
-        let support = FileManager.default.urls(
-            for: .applicationSupportDirectory,
-            in: .userDomainMask
-        )[0]
-        
-        return support
-            .appendingPathComponent("LiveContainerSwift", isDirectory: true)
-            .appendingPathComponent("Tweaks", isDirectory: true)
+        return ContainerPaths.shared.tweaksURL
+            .standardizedFileURL
     }
     
     nonisolated static var tweaksDirectory: URL {
-        managerDirectory.appendingPathComponent(
-            "Files",
-            isDirectory: true
-        )
+        managerDirectory
     }
     
     nonisolated static var metadataURL: URL {
-        managerDirectory.appendingPathComponent("tweaks.json")
+        ContainerPaths.shared.installedTweaksMetadataURL
     }
     
     nonisolated static func fileURL(for record: TweakRecord) -> URL {
         tweaksDirectory
-            .appendingPathComponent(record.id.uuidString, isDirectory: true)
+            .appendingPathComponent(
+                record.id.uuidString,
+                isDirectory: true
+            )
             .appendingPathComponent(record.fileName)
     }
     
-    private func createDirectories() {
-        try? fileManager.createDirectory(
-            at: Self.tweaksDirectory,
+    private func createDirectories() throws {
+        try fileManager.createDirectory(
+            at: Self.managerDirectory,
+            withIntermediateDirectories: true
+        )
+        
+        try fileManager.createDirectory(
+            at: Self.metadataURL.deletingLastPathComponent(),
             withIntermediateDirectories: true
         )
     }
-    
     // MARK: - Import
     
     @discardableResult
+    
     func importDylib(from sourceURL: URL) throws -> TweakRecord {
+        
+        // MARK: Validate file
         
         guard sourceURL.pathExtension.lowercased() == "dylib" else {
             throw TweakStoreError.invalidFileType
@@ -115,30 +124,61 @@ final class TweakStore: ObservableObject {
             throw TweakStoreError.fileNotFound
         }
         
+        // MARK: Prepare destination
+        // MARK: Prepare Destination
+        
+        try createDirectories()
+        
         let id = UUID()
         let fileName = sourceURL.lastPathComponent
-        let destinationDirectory = Self.tweaksDirectory
-            .appendingPathComponent(id.uuidString, isDirectory: true)
         
-        try fileManager.createDirectory(
-            at: destinationDirectory,
-            withIntermediateDirectories: true
-        )
+        let destinationDirectory = Self.tweaksDirectory
+            .appendingPathComponent(
+                id.uuidString,
+                isDirectory: true
+            )
+        
+        let stagingDirectory = Self.tweaksDirectory
+            .appendingPathComponent(
+                ".import_\(id.uuidString)",
+                isDirectory: true
+            )
+        
+        let stagedFileURL = stagingDirectory
+            .appendingPathComponent(fileName)
         
         let destinationURL = destinationDirectory
             .appendingPathComponent(fileName)
         
+        // MARK: Stage Import
+        
         do {
+            try fileManager.createDirectory(
+                at: stagingDirectory,
+                withIntermediateDirectories: true
+            )
+            
             try fileManager.copyItem(
                 at: sourceURL,
-                to: destinationURL
+                to: stagedFileURL
             )
+            
+            try fileManager.moveItem(
+                at: stagingDirectory,
+                to: destinationDirectory
+            )
+            
         } catch {
+            try? fileManager.removeItem(at: stagingDirectory)
             try? fileManager.removeItem(at: destinationDirectory)
             throw error
         }
         
-        let defaultName = sourceURL.deletingPathExtension().lastPathComponent
+        // MARK: Create record
+        
+        let defaultName = sourceURL
+            .deletingPathExtension()
+            .lastPathComponent
         
         let record = TweakRecord(
             id: id,
@@ -153,16 +193,22 @@ final class TweakStore: ObservableObject {
         
         tweaks.insert(record, at: 0)
         
+        // MARK: Save metadata
+        
         do {
             try save()
         } catch {
             tweaks.removeAll { $0.id == id }
+            
+            // Remove only the newly imported Tweak directory.
             try? fileManager.removeItem(at: destinationDirectory)
+            
             throw error
         }
         
         return record
     }
+
     
     // MARK: - Update
     
@@ -203,24 +249,79 @@ final class TweakStore: ObservableObject {
         }
         
         let directory = Self.tweaksDirectory
-            .appendingPathComponent(record.id.uuidString, isDirectory: true)
+            .appendingPathComponent(
+                record.id.uuidString,
+                isDirectory: true
+            )
         
-        try? fileManager.removeItem(at: directory)
+        if fileManager.fileExists(atPath: directory.path) {
+            try fileManager.removeItem(at: directory)
+        }
         
+        let previousTweaks = tweaks
         tweaks.removeAll { $0.id == id }
-        try save()
+        
+        do {
+            try save()
+        } catch {
+            tweaks = previousTweaks
+            throw error
+        }
     }
     
     func removeTweaks(ids: Set<UUID>) throws {
-        for record in tweaks where ids.contains(record.id) {
-            let directory = Self.tweaksDirectory
-                .appendingPathComponent(record.id.uuidString, isDirectory: true)
-            
-            try? fileManager.removeItem(at: directory)
-        }
+        let records = tweaks.filter { ids.contains($0.id) }
+        let previousTweaks = tweaks
         
-        tweaks.removeAll { ids.contains($0.id) }
-        try save()
+        var removedDirectories: [(original: URL, backup: URL)] = []
+        
+        do {
+            for record in records {
+                let directory = Self.tweaksDirectory
+                    .appendingPathComponent(
+                        record.id.uuidString,
+                        isDirectory: true
+                    )
+                
+                guard fileManager.fileExists(atPath: directory.path) else {
+                    continue
+                }
+                
+                let backup = Self.tweaksDirectory
+                    .appendingPathComponent(
+                        ".delete_\(record.id.uuidString)",
+                        isDirectory: true
+                    )
+                
+                try fileManager.moveItem(
+                    at: directory,
+                    to: backup
+                )
+                
+                removedDirectories.append((directory, backup))
+            }
+            
+            tweaks.removeAll { ids.contains($0.id) }
+            try save()
+            
+            for item in removedDirectories {
+                try? fileManager.removeItem(at: item.backup)
+            }
+            
+        } catch {
+            tweaks = previousTweaks
+            
+            for item in removedDirectories.reversed() {
+                if fileManager.fileExists(atPath: item.backup.path) {
+                    try? fileManager.moveItem(
+                        at: item.backup,
+                        to: item.original
+                    )
+                }
+            }
+            
+            throw error
+        }
     }
     
     // MARK: - Persistence
@@ -239,7 +340,7 @@ final class TweakStore: ObservableObject {
     }
     
     private func save() throws {
-        createDirectories()
+        try createDirectories()
         
         let data = try encoder.encode(tweaks)
         try data.write(to: Self.metadataURL, options: .atomic)

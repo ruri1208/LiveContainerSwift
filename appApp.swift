@@ -24,13 +24,36 @@ struct IPAContainerApp: App {
 
 @main
 enum ContainerEntryPoint {
+    
+    private static func prepareHostTweakDirectory() {
+        let hostTweaksDirectory = ContainerPaths.shared.tweaksURL
+            .standardizedFileURL
+        
+        UserDefaults.standard.set(
+            hostTweaksDirectory.path,
+            forKey: "com.ruri.livecontainer.hostTweaksDir"
+        )
+        
+        print(
+            "[ContainerEntryPoint] Host Tweak directory: \(hostTweaksDirectory.path)"
+        )
+    }
+
+    
     static func main() {
+        
+        // Save the Host Tweak path before Guest Bundle.main swizzling.
+        prepareHostTweakDirectory()
+        
         if AppLauncher.launchPendingGuestAtProcessEntry() {
             return
         }
+        
         IPAContainerApp.main()
     }
 }
+
+
 import Foundation
 import UIKit
 

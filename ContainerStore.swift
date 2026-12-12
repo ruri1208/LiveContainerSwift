@@ -34,16 +34,12 @@ final class ContainerStore: ObservableObject {
         paths.dataURL
     }
     
-    var certificatesRootURL: URL {
-        paths.certificatesURL
-    }
-    
     var temporaryRootURL: URL {
         paths.temporaryURL
     }
     
     private var metadataURL: URL {
-        paths.metadataURL
+        paths.installedAppsMetadataURL
     }
     
     // MARK: Initialization
@@ -422,20 +418,82 @@ final class ContainerStore: ObservableObject {
         
         let dataDirectory = app.dataURL
         
-        if fileManager.fileExists(
-            atPath: dataDirectory.path
-        ) {
-            
-            try fileManager.removeItem(
-                at: dataDirectory
+        let stagingDirectory = temporaryRootURL
+            .appendingPathComponent(
+                "reset_\(UUID().uuidString)",
+                isDirectory: true
             )
+        
+        let backupDirectory = temporaryRootURL
+            .appendingPathComponent(
+                "backup_\(UUID().uuidString)",
+                isDirectory: true
+            )
+        
+        defer {
+            try? fileManager.removeItem(at: stagingDirectory)
+            try? fileManager.removeItem(at: backupDirectory)
         }
         
         try Self.createIsolatedDataDirectories(
             for: app,
-            dataRootURL: dataRootURL,
+            dataRootURL: temporaryRootURL,
             fileManager: fileManager
         )
+        
+        let stagedDataDirectory = temporaryRootURL
+            .appendingPathComponent(
+                app.sandboxFolderName,
+                isDirectory: true
+            )
+        
+        defer {
+            try? fileManager.removeItem(at: stagedDataDirectory)
+        }
+        
+        try fileManager.moveItem(
+            at: stagedDataDirectory,
+            to: stagingDirectory
+        )
+        
+        var didBackup = false
+        
+        do {
+            
+            if fileManager.fileExists(atPath: dataDirectory.path) {
+                
+                try fileManager.moveItem(
+                    at: dataDirectory,
+                    to: backupDirectory
+                )
+                
+                didBackup = true
+            }
+            
+            try fileManager.moveItem(
+                at: stagingDirectory,
+                to: dataDirectory
+            )
+            
+            if didBackup {
+                try? fileManager.removeItem(at: backupDirectory)
+            }
+            
+        } catch {
+            
+            try? fileManager.removeItem(at: dataDirectory)
+            
+            if didBackup,
+               fileManager.fileExists(atPath: backupDirectory.path) {
+                
+                try? fileManager.moveItem(
+                    at: backupDirectory,
+                    to: dataDirectory
+                )
+            }
+            
+            throw error
+        }
     }
     
     // MARK: App Lookup
@@ -628,6 +686,11 @@ final class ContainerStore: ObservableObject {
     private func saveInstalledApps() {
         
         do {
+            
+            try fileManager.createDirectory(
+                at: paths.metaDataURL,
+                withIntermediateDirectories: true
+            )
             
             let data = try JSONEncoder().encode(
                 installedApps

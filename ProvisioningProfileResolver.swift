@@ -1,17 +1,15 @@
-
 import Foundation
 
 // MARK: - Profile Source
 
 enum ProvisioningProfileSource {
     case container
-    case imported
 }
 
 // MARK: - Resolved Profile
 
 struct ResolvedProvisioningProfile {
-
+    
     let profile: ProvisioningProfile
     let fileURL: URL
     let source: ProvisioningProfileSource
@@ -20,23 +18,13 @@ struct ResolvedProvisioningProfile {
 // MARK: - Resolver Error
 
 enum ProvisioningProfileResolverError: LocalizedError {
-
+    
     case containerProfileUnavailable
-    case importedProfilesUnavailable
-    case profileNotFound
-
+    
     var errorDescription: String? {
-
         switch self {
-
         case .containerProfileUnavailable:
             return "The container provisioning profile is unavailable."
-
-        case .importedProfilesUnavailable:
-            return "Unable to load imported provisioning profiles."
-
-        case .profileNotFound:
-            return "No readable provisioning profile was found."
         }
     }
 }
@@ -44,84 +32,45 @@ enum ProvisioningProfileResolverError: LocalizedError {
 // MARK: - Resolver
 
 final class ProvisioningProfileResolver {
-
+    
     static let shared = ProvisioningProfileResolver()
-
+    
     private let profileManager =
-        ProvisioningProfileManager.shared
-
-    private let profileStore =
-        ProvisioningProfileStore.shared
-
+    ProvisioningProfileManager.shared
+    
     private init() {}
-
+    
     // MARK: Resolve
-
-    /// Priority:
-    /// 1. Container application's embedded.mobileprovision
-    /// 2. Explicitly supplied imported profile
-    /// 3. Profiles saved in the container
-
-    func resolve(
-        importedProfileURL: URL? = nil
-    ) throws -> ResolvedProvisioningProfile {
-
-        // First: Container's own embedded profile.
-
-        let containerProfileURL = Bundle.main.bundleURL
+    
+    func resolve() throws -> ResolvedProvisioningProfile {
+        
+        let profileURL = Bundle.main.bundleURL
             .appendingPathComponent(
-                "embedded.mobileprovision"
+                "embedded.mobileprovision",
+                isDirectory: false
             )
-
-        if FileManager.default.fileExists(
-            atPath: containerProfileURL.path
-        ) {
-
-            if let profile = try? profileManager.load(
-                from: containerProfileURL
-            ) {
-
-                return ResolvedProvisioningProfile(
-                    profile: profile,
-                    fileURL: containerProfileURL,
-                    source: .container
-                )
-            }
+        
+        guard FileManager.default.fileExists(
+            atPath: profileURL.path
+        ) else {
+            throw ProvisioningProfileResolverError
+                .containerProfileUnavailable
         }
-
-        // Second: Explicitly supplied imported profile.
-
-        if let importedProfileURL,
-           let profile = try? profileManager.load(
-                from: importedProfileURL
-           ) {
-
+        
+        do {
+            let profile = try profileManager.load(
+                from: profileURL
+            )
+            
             return ResolvedProvisioningProfile(
                 profile: profile,
-                fileURL: importedProfileURL,
-                source: .imported
+                fileURL: profileURL,
+                source: .container
             )
-        }
-
-        // Third: Previously imported profiles.
-
-        let storedProfiles: [StoredProvisioningProfile]
-
-        do {
-            storedProfiles = try profileStore.loadAll()
+            
         } catch {
             throw ProvisioningProfileResolverError
-                .importedProfilesUnavailable
+                .containerProfileUnavailable
         }
-
-        guard let stored = storedProfiles.first else {
-            throw ProvisioningProfileResolverError.profileNotFound
-        }
-
-        return ResolvedProvisioningProfile(
-            profile: stored.profile,
-            fileURL: stored.fileURL,
-            source: .imported
-        )
     }
 }

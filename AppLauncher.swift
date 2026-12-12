@@ -311,8 +311,19 @@ final class AppLauncher: ObservableObject {
         // Capture Host bundle info and Tweaks directory before Guest paths / Bundle.main are switched.
         let hostBundleURL = Bundle.main.bundleURL.standardizedFileURL
         let hostBundleIdentifier = Bundle.main.bundleIdentifier ?? ""
-        let hostTweaksDirPath = TweakStore.managerDirectory.path
-        defaults.set(hostTweaksDirPath, forKey: "com.ruri.livecontainer.hostTweaksDir")
+        
+       
+        // Resolve the current Host Tweak directory.
+        // Always use the Documents-based ContainerPaths root.
+        // Preserve the Host Tweak directory before Guest Bundle swizzling.
+        let hostTweaksDirectory = ContainerPaths.shared.tweaksURL
+            .standardizedFileURL
+        
+        defaults.set(
+            hostTweaksDirectory.path,
+            forKey: "com.ruri.livecontainer.hostTweaksDir"
+        )
+
         
         if !hostBundleIdentifier.isEmpty {
             defaults.set(

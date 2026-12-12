@@ -11,72 +11,83 @@ import Foundation
 // MARK: - Container Paths
 
 struct ContainerPaths {
-
+    
     static let shared = ContainerPaths()
-
+    
     let rootURL: URL
     let appsURL: URL
     let dataURL: URL
-    let certificatesURL: URL
+    let tweaksURL: URL
+    let metaDataURL: URL
     let temporaryURL: URL
-    let metadataURL: URL
-
+    
+    let installedAppsMetadataURL: URL
+    let installedTweaksMetadataURL: URL
+    
     init(
         fileManager: FileManager = .default
     ) {
-
-        let applicationSupport = fileManager.urls(
-            for: .applicationSupportDirectory,
+        
+        let documentsURL = fileManager.urls(
+            for: .documentDirectory,
             in: .userDomainMask
         ).first ?? fileManager.temporaryDirectory
-
-        let root = applicationSupport.appendingPathComponent(
-            "LiveContainerSwift",
-            isDirectory: true
-        )
-
-        self.rootURL = root
-
-        self.appsURL = root.appendingPathComponent(
+        
+        // Documents is now the container root.
+        self.rootURL = documentsURL
+        
+        self.appsURL = documentsURL.appendingPathComponent(
             "Apps",
             isDirectory: true
         )
-
-        self.dataURL = root.appendingPathComponent(
+        
+        self.dataURL = documentsURL.appendingPathComponent(
             "Data",
             isDirectory: true
         )
-
-        self.certificatesURL = root.appendingPathComponent(
-            "Certificates",
+        
+        self.tweaksURL = documentsURL.appendingPathComponent(
+            "Tweaks",
             isDirectory: true
         )
-
+        
+        let metaDataDirectory = documentsURL.appendingPathComponent(
+            "MetaData",
+            isDirectory: true
+        )
+        
+        self.metaDataURL = metaDataDirectory
+        
+        self.installedAppsMetadataURL = metaDataDirectory.appendingPathComponent(
+            "installed_apps.json"
+        )
+        
+        self.installedTweaksMetadataURL = metaDataDirectory.appendingPathComponent(
+            "installed_tweaks.json"
+        )
+        
+        // Temporary files remain outside Documents.
         self.temporaryURL = fileManager.temporaryDirectory
             .appendingPathComponent(
                 "LiveContainerTemp",
                 isDirectory: true
             )
-
-        self.metadataURL = root.appendingPathComponent(
-            "installed_apps.json"
-        )
     }
-
+    
     func createDirectories(
         fileManager: FileManager = .default
     ) throws {
-
+        
         let directories = [
-            rootURL,
             appsURL,
             dataURL,
-            certificatesURL,
+            tweaksURL,
+            metaDataURL,
             temporaryURL
         ]
-
+        
         for directory in directories {
-
+            
             try fileManager.createDirectory(
                 at: directory,
                 withIntermediateDirectories: true
@@ -88,36 +99,36 @@ struct ContainerPaths {
 // MARK: - Installed App
 
 struct InstalledApp: Identifiable, Codable, Equatable {
-
+    
     let id: UUID
-
+    
     let name: String
-
+    
     let bundleIdentifier: String
-
+    
     let version: String
-
+    
     let executableName: String
-
+    
     let sandboxFolderName: String
-
+    
     let installedAt: Date
-
+    
     // MARK: Container URLs
-
+    
     var bundleURL: URL {
-
+        
         ContainerPaths.shared.appsURL
             .appendingPathComponent(
                 sandboxFolderName,
                 isDirectory: true
             )
     }
-
+    
     var appBundleURL: URL? {
-
+        
         let fileManager = FileManager.default
-
+        
         guard let contents = try? fileManager.contentsOfDirectory(
             at: bundleURL,
             includingPropertiesForKeys: [.isDirectoryKey],
@@ -125,48 +136,48 @@ struct InstalledApp: Identifiable, Codable, Equatable {
         ) else {
             return nil
         }
-
+        
         return contents.first { url in
-
+            
             guard url.pathExtension.lowercased() == "app" else {
                 return false
             }
-
+            
             let values = try? url.resourceValues(
                 forKeys: [.isDirectoryKey]
             )
-
+            
             return values?.isDirectory == true
         }
     }
-
+    
     var dataURL: URL {
-
+        
         ContainerPaths.shared.dataURL
             .appendingPathComponent(
                 sandboxFolderName,
                 isDirectory: true
             )
     }
-
+    
     var documentsURL: URL {
-
+        
         dataURL.appendingPathComponent(
             "Documents",
             isDirectory: true
         )
     }
-
+    
     var libraryURL: URL {
-
+        
         dataURL.appendingPathComponent(
             "Library",
             isDirectory: true
         )
     }
-
+    
     var tmpURL: URL {
-
+        
         dataURL.appendingPathComponent(
             "tmp",
             isDirectory: true
@@ -177,15 +188,15 @@ struct InstalledApp: Identifiable, Codable, Equatable {
 // MARK: - Certificate Information
 
 struct CertificateInfo: Codable, Equatable {
-
+    
     let fileName: String
-
+    
     let organizationalUnit: String?
-
+    
     let expirationDate: Date
-
+    
     let importedDate: Date
-
+    
     var isExpired: Bool {
         expirationDate <= Date()
     }
@@ -194,34 +205,34 @@ struct CertificateInfo: Codable, Equatable {
 // MARK: - Provisioning Profile
 
 struct ContainerProvisioningProfile {
-
+    
     let rawData: Data
-
+    
     let plist: [String: Any]
-
+    
     let name: String?
-
+    
     let teamIdentifier: String?
-
+    
     let expirationDate: Date?
-
+    
     let entitlements: [String: Any]
-
+    
     var isExpired: Bool {
-
+        
         guard let expirationDate else {
             return false
         }
-
+        
         return expirationDate <= Date()
     }
-
+    
     var entitlementsXMLData: Data? {
-
+        
         guard !entitlements.isEmpty else {
             return nil
         }
-
+        
         return try? PropertyListSerialization.data(
             fromPropertyList: entitlements,
             format: .xml,
@@ -233,17 +244,17 @@ struct ContainerProvisioningProfile {
 // MARK: - Launch Session
 
 struct LaunchSession: Identifiable {
-
+    
     let id: UUID
-
+    
     let app: InstalledApp
-
+    
     let startedAt: Date
-
+    
     var loadedLibraries: [String]
-
+    
     var activeEntrySymbol: String?
-
+    
     init(
         id: UUID = UUID(),
         app: InstalledApp,
@@ -251,7 +262,7 @@ struct LaunchSession: Identifiable {
         loadedLibraries: [String] = [],
         activeEntrySymbol: String? = nil
     ) {
-
+        
         self.id = id
         self.app = app
         self.startedAt = startedAt
@@ -263,43 +274,43 @@ struct LaunchSession: Identifiable {
 // MARK: - Container Errors
 
 enum ContainerError: LocalizedError {
-
+    
     case directoryCreationFailed(String)
-
+    
     case invalidAppIdentifier
-
+    
     case appNotInstalled
-
+    
     case appBundleNotFound
-
+    
     case executableNotFound(String)
-
+    
     case metadataReadFailed
-
+    
     case metadataWriteFailed
-
+    
     var errorDescription: String? {
-
+        
         switch self {
-
+            
         case .directoryCreationFailed(let path):
             return "Unable to create container directory: \(path)"
-
+            
         case .invalidAppIdentifier:
             return "Invalid application bundle identifier."
-
+            
         case .appNotInstalled:
             return "The requested application is not installed."
-
+            
         case .appBundleNotFound:
             return "The application bundle could not be found."
-
+            
         case .executableNotFound(let path):
             return "Application executable not found: \(path)"
-
+            
         case .metadataReadFailed:
             return "Unable to read installed application metadata."
-
+            
         case .metadataWriteFailed:
             return "Unable to save installed application metadata."
         }
