@@ -1,3 +1,4 @@
+
 //
 // ContainerStore.swift
 // App
@@ -19,6 +20,9 @@ final class ContainerStore: ObservableObject {
     
     private let fileManager = FileManager.default
     private let paths = ContainerPaths.shared
+    
+    // Prevent concurrent IPA installations from generating duplicate Bundle IDs.
+    private var isInstallingIPA = false
     
     // MARK: Directories
     
@@ -48,7 +52,71 @@ final class ContainerStore: ObservableObject {
         ensureBaseDirectories()
         loadInstalledApps()
     }
+    // MARK: Guest Preferences Isolation
     
+    func preferencesDirectoryURL(for app: InstalledApp) -> URL {
+        app.dataURL
+            .appendingPathComponent("Library", isDirectory: true)
+            .appendingPathComponent("Preferences", isDirectory: true)
+    }
+    
+    func preferencesPlistURL(for app: InstalledApp) -> URL {
+        preferencesDirectoryURL(for: app)
+            .appendingPathComponent("\(app.bundleIdentifier).plist", isDirectory: false)
+    }
+    
+    // MARK: Guest UserDefaults Cleanup
+    
+    /// Removes the persistent UserDefaults domain and preference plist
+    /// belonging to one Guest App.
+    private func clearGuestUserDefaults(
+        for app: InstalledApp
+    ) {
+        let bundleIdentifier = app.bundleIdentifier
+        
+        guard !bundleIdentifier.isEmpty else {
+            return
+        }
+        
+        // Never remove the Host application's own preferences.
+        if bundleIdentifier == Bundle.main.bundleIdentifier {
+            return
+        }
+        
+        // Remove the Guest's persistent UserDefaults suite.
+        if let guestDefaults = UserDefaults(
+            suiteName: bundleIdentifier
+        ) {
+            guestDefaults.removePersistentDomain(
+                forName: bundleIdentifier
+            )
+            guestDefaults.synchronize()
+        }
+        
+        // Also remove the preference plist from this Guest's
+        // isolated data directory.
+        let plistURL = preferencesPlistURL(for: app)
+        
+        if fileManager.fileExists(atPath: plistURL.path) {
+            try? fileManager.removeItem(at: plistURL)
+        }
+    }
+    
+    /// Clears UserDefaults for all currently installed Guest Apps.
+    /// Returns the number of Guest Apps processed.
+    @discardableResult
+    func clearAllGuestUserDefaults() -> Int {
+        let apps = installedApps
+        var clearedCount = 0
+        
+        for app in apps {
+            clearGuestUserDefaults(for: app)
+            clearedCount += 1
+        }
+        
+        return clearedCount
+    }
+
     // MARK: Directory Setup
     
     func ensureBaseDirectories() {
@@ -70,9 +138,90 @@ final class ContainerStore: ObservableObject {
     
     // MARK: IPA Installation
     
+    // Original installation API.
+    // Existing callers continue to replace the matching app
+    // while preserving its isolated data.
+    
     func installIPA(
         from sourceURL: URL
     ) async throws -> InstalledApp {
+        
+        try await installIPAImplementation(
+            from: sourceURL,
+            asSeparateInstance: false
+        )
+    }
+    
+    // Original separate-instance installation API.
+    
+    func installIPA(
+        from sourceURL: URL,
+        asSeparateInstance: Bool
+    ) async throws -> InstalledApp {
+        
+        try await installIPAImplementation(
+            from: sourceURL,
+            asSeparateInstance: asSeparateInstance
+        )
+    }
+    
+    // Custom Bundle ID suffix installation API.
+    
+    func installIPA(
+        from sourceURL: URL,
+        customBundleSuffix: String
+    ) async throws -> InstalledApp {
+        
+        try await installIPAImplementation(
+            from: sourceURL,
+            asSeparateInstance: true,
+            customBundleSuffix: customBundleSuffix
+        )
+    }
+    
+    // MARK: IPA Installation Implementation
+    
+    // Keep the original private function signature.
+    
+    private func installIPAImplementation(
+        from sourceURL: URL,
+        asSeparateInstance: Bool
+    ) async throws -> InstalledApp {
+        
+        try await installIPAImplementation(
+            from: sourceURL,
+            asSeparateInstance: asSeparateInstance,
+            customBundleSuffix: nil
+        )
+    }
+    
+    // Extended implementation supporting custom Bundle ID suffixes.
+    
+    private func installIPAImplementation(
+        from sourceURL: URL,
+        asSeparateInstance: Bool,
+        customBundleSuffix: String?
+    ) async throws -> InstalledApp {
+        
+        // Prevent overlapping installations.
+        
+        guard !isInstallingIPA else {
+            
+            throw NSError(
+                domain: "ContainerStore",
+                code: 1005,
+                userInfo: [
+                    NSLocalizedDescriptionKey:
+                        "Another app installation is already in progress."
+                ]
+            )
+        }
+        
+        isInstallingIPA = true
+        
+        defer {
+            isInstallingIPA = false
+        }
         
         ensureBaseDirectories()
         
@@ -108,6 +257,51 @@ final class ContainerStore: ObservableObject {
                 userInfo: [
                     NSLocalizedDescriptionKey:
                         "The selected file is not an IPA archive."
+                ]
+            )
+        }
+        
+        // Validate custom suffix before extraction.
+        
+        let normalizedSuffix: String?
+        
+        if let customBundleSuffix {
+            
+            let suffix = customBundleSuffix.trimmingCharacters(
+                in: .whitespacesAndNewlines
+            )
+            
+            guard !suffix.isEmpty,
+                  suffix.range(
+                    of: #"^[A-Za-z][A-Za-z0-9-]*$"#,
+                    options: .regularExpression
+                  ) != nil else {
+                
+                throw NSError(
+                    domain: "ContainerStore",
+                    code: 1006,
+                    userInfo: [
+                        NSLocalizedDescriptionKey:
+                            "The custom Bundle ID suffix is invalid. Use letters, numbers, or hyphens, beginning with a letter."
+                    ]
+                )
+            }
+            
+            normalizedSuffix = suffix
+            
+        } else {
+            
+            normalizedSuffix = nil
+        }
+        
+        guard normalizedSuffix == nil || asSeparateInstance else {
+            
+            throw NSError(
+                domain: "ContainerStore",
+                code: 1008,
+                userInfo: [
+                    NSLocalizedDescriptionKey:
+                        "A custom Bundle ID suffix can only be used for a separate instance."
                 ]
             )
         }
@@ -181,11 +375,13 @@ final class ContainerStore: ObservableObject {
                 )
             }
             
-            guard let infoDictionary = try?
+            var infoFormat = PropertyListSerialization.PropertyListFormat.xml
+            
+            guard var infoDictionary = try?
                     PropertyListSerialization.propertyList(
                         from: infoData,
                         options: [],
-                        format: nil
+                        format: &infoFormat
                     ) as? [String: Any] else {
                 
                 throw NSError(
@@ -198,547 +394,654 @@ final class ContainerStore: ObservableObject {
                 )
             }
             
-            // MARK: Read App Metadata
+            // MARK: Read Original Bundle ID
             
-            guard let bundleIdentifier =
+            guard let originalBundleIdentifier =
                     infoDictionary["CFBundleIdentifier"] as? String,
-                  !bundleIdentifier.isEmpty else {
+                  !originalBundleIdentifier.isEmpty else {
                 
                 throw ContainerError.invalidAppIdentifier
             }
             
-            let displayName =
-            infoDictionary["CFBundleDisplayName"] as? String
-            ?? infoDictionary["CFBundleName"] as? String
-            ?? sourceAppURL.deletingPathExtension()
-                .lastPathComponent
+            // MARK: Resolve Installation Bundle ID
             
-            let version =
-            infoDictionary["CFBundleShortVersionString"] as? String
-            ?? infoDictionary["CFBundleVersion"] as? String
-            ?? "1.0"
+            let bundleIdentifier: String
             
-            guard let executableName =
-                    infoDictionary["CFBundleExecutable"] as? String,
-                  !executableName.isEmpty else {
+            if asSeparateInstance {
                 
-                throw ContainerError.executableNotFound(
-                    sourceAppURL.path
-                )
-            }
-            
-            // MARK: Resolve Existing Installation by Bundle ID
-            
-            let matchingApps = existingAppsSnapshot.filter {
-                $0.bundleIdentifier == bundleIdentifier
-            }
-            let existingMatch = matchingApps.first
-            let isOverwriting = existingMatch != nil
-            
-            let appID = existingMatch?.id ?? UUID()
-            let sandboxFolderName = existingMatch?.sandboxFolderName ?? UUID().uuidString
-            
-            let app = InstalledApp(
-                id: appID,
-                name: displayName,
-                bundleIdentifier: bundleIdentifier,
-                version: version,
-                executableName: executableName,
-                sandboxFolderName: sandboxFolderName,
-                installedAt: Date()
-            )
-            
-            let appContainerDirectory = appsDirectory
-                .appendingPathComponent(
-                    sandboxFolderName,
-                    isDirectory: true
-                )
-            
-            let appDataDirectory = dataDirectory
-                .appendingPathComponent(
-                    sandboxFolderName,
-                    isDirectory: true
-                )
-            
-            // Keep a backup of the previous bundle during overwrite so rollback never touches sandbox data.
-            let backupBundleDirectory = stagingDirectory
-                .appendingPathComponent(
-                    "backup_\(sandboxFolderName)",
-                    isDirectory: true
-                )
-            
-            var didBackupExistingBundle = false
-            
-            do {
-                
-                if isOverwriting, fm.fileExists(atPath: appContainerDirectory.path) {
+                if let normalizedSuffix {
                     
-                    try fm.moveItem(
-                        at: appContainerDirectory,
-                        to: backupBundleDirectory
-                    )
-                    didBackupExistingBundle = true
-                }
-                
-                try fm.createDirectory(
-                    at: appContainerDirectory,
-                    withIntermediateDirectories: true
-                )
-                
-                // MARK: Copy App Bundle
-                
-                let destinationAppURL = appContainerDirectory
-                    .appendingPathComponent(
-                        sourceAppURL.lastPathComponent,
-                        isDirectory: true
-                    )
-                
-                try fm.copyItem(
-                    at: sourceAppURL,
-                    to: destinationAppURL
-                )
-                
-                // MARK: Validate Executable
-                
-                let executableURL = destinationAppURL
-                    .appendingPathComponent(
-                        executableName,
-                        isDirectory: false
-                    )
-                
-                guard fm.fileExists(
-                    atPath: executableURL.path
-                ) else {
+                    // Custom suffix:
+                    // com.example.app.private
                     
-                    throw ContainerError.executableNotFound(
-                        executableURL.path
-                    )
-                }
-                
-                // MARK: Create or Preserve Isolated Data Directories
-                
-                try Self.createIsolatedDataDirectories(
-                    for: app,
-                    dataRootURL: dataDirectory,
-                    fileManager: fm
-                )
-                
-                // Remove backup after new bundle and executable are verified.
-                if didBackupExistingBundle {
-                    try? fm.removeItem(at: backupBundleDirectory)
-                }
-                
-                // Clean up stale bundle folders from any extra duplicate records with the same Bundle ID,
-                // while leaving their sandbox data intact.
-                for duplicate in matchingApps where duplicate.sandboxFolderName != sandboxFolderName {
-                    if fm.fileExists(atPath: duplicate.bundleURL.path) {
-                        try? fm.removeItem(at: duplicate.bundleURL)
+                    bundleIdentifier =
+                    "\(originalBundleIdentifier).\(normalizedSuffix)"
+                    
+                    // Reject an already-used custom Bundle ID.
+                    
+                    guard !existingAppsSnapshot.contains(where: {
+                        $0.bundleIdentifier == bundleIdentifier
+                    }) else {
+                        
+                        throw NSError(
+                            domain: "ContainerStore",
+                            code: 1007,
+                            userInfo: [
+                                NSLocalizedDescriptionKey:
+                                    "This Bundle ID is already in use: \(bundleIdentifier)"
+                            ]
+                        )
                     }
+                    
+                } else {
+                    
+                    // Automatic suffix:
+                    // com.example.app1
+                    // com.example.app2
+                    
+                    var suffix = 1
+                    var candidate: String
+                    
+                    repeat {
+                        
+                        candidate =
+                        "\(originalBundleIdentifier)\(suffix)"
+                        
+                        suffix += 1
+                        
+                    } while existingAppsSnapshot.contains {
+                    $0.bundleIdentifier == candidate
                 }
                 
-                return app
-                
-            } catch {
-                
-                try? fm.removeItem(
-                    at: appContainerDirectory
-                )
-                
-                if didBackupExistingBundle,
-                   fm.fileExists(atPath: backupBundleDirectory.path) {
-                    
-                    try? fm.moveItem(
-                        at: backupBundleDirectory,
-                        to: appContainerDirectory
-                    )
-                } else if !isOverwriting {
-                    
-                    // Only clean up newly created sandbox data on a brand-new install failure.
-                    try? fm.removeItem(
-                        at: appDataDirectory
-                    )
-                }
-                
-                throw error
+                bundleIdentifier = candidate
             }
             
-        }.value
-        
-        // MARK: Update Store (Replace Duplicate Bundle IDs)
-        
-        installedApps.removeAll {
-            $0.bundleIdentifier == newApp.bundleIdentifier
-        }
-        installedApps.append(newApp)
-        
-        saveInstalledApps()
-        
-        return newApp
-    }
-    
-    // MARK: App Removal
-    
-    func deleteApp(
-        _ app: InstalledApp
-    ) throws {
-        
-        let appDirectory = app.bundleURL
-        let dataDirectory = app.dataURL
-        
-        if fileManager.fileExists(
-            atPath: appDirectory.path
-        ) {
+            // Update the main Guest App Info.plist.
             
-            try fileManager.removeItem(
-                at: appDirectory
-            )
-        }
-        
-        if fileManager.fileExists(
-            atPath: dataDirectory.path
-        ) {
+            infoDictionary["CFBundleIdentifier"] = bundleIdentifier
             
-            try fileManager.removeItem(
-                at: dataDirectory
+            let updatedInfoData = try PropertyListSerialization.data(
+                fromPropertyList: infoDictionary,
+                format: infoFormat,
+                options: 0
+            )
+            
+            try updatedInfoData.write(
+                to: infoURL,
+                options: .atomic
+            )
+            
+        } else {
+            
+            bundleIdentifier = originalBundleIdentifier
+        }
+        
+        // MARK: Read App Metadata
+        
+        let displayName =
+        infoDictionary["CFBundleDisplayName"] as? String
+        ?? infoDictionary["CFBundleName"] as? String
+        ?? sourceAppURL.deletingPathExtension()
+            .lastPathComponent
+        
+        let version =
+        infoDictionary["CFBundleShortVersionString"] as? String
+        ?? infoDictionary["CFBundleVersion"] as? String
+        ?? "1.0"
+        
+        guard let executableName =
+                infoDictionary["CFBundleExecutable"] as? String,
+              !executableName.isEmpty else {
+            
+            throw ContainerError.executableNotFound(
+                sourceAppURL.path
             )
         }
         
-        installedApps.removeAll {
-            $0.id == app.id
+        // MARK: Resolve Existing Installation by Bundle ID
+        
+        let matchingApps = existingAppsSnapshot.filter {
+            $0.bundleIdentifier == bundleIdentifier
         }
         
-        saveInstalledApps()
-    }
-    
-    // MARK: Reset App Data
-    
-    func resetAppData(
-        _ app: InstalledApp
-    ) throws {
+        let existingMatch = matchingApps.first
+        let isOverwriting = existingMatch != nil
         
-        let dataDirectory = app.dataURL
+        let appID = existingMatch?.id ?? UUID()
         
-        let stagingDirectory = temporaryRootURL
-            .appendingPathComponent(
-                "reset_\(UUID().uuidString)",
-                isDirectory: true
-            )
+        let sandboxFolderName =
+        existingMatch?.sandboxFolderName
+        ?? UUID().uuidString
         
-        let backupDirectory = temporaryRootURL
-            .appendingPathComponent(
-                "backup_\(UUID().uuidString)",
-                isDirectory: true
-            )
-        
-        defer {
-            try? fileManager.removeItem(at: stagingDirectory)
-            try? fileManager.removeItem(at: backupDirectory)
-        }
-        
-        try Self.createIsolatedDataDirectories(
-            for: app,
-            dataRootURL: temporaryRootURL,
-            fileManager: fileManager
+        let app = InstalledApp(
+            id: appID,
+            name: displayName,
+            bundleIdentifier: bundleIdentifier,
+            version: version,
+            executableName: executableName,
+            sandboxFolderName: sandboxFolderName,
+            installedAt: Date()
         )
         
-        let stagedDataDirectory = temporaryRootURL
+        let appContainerDirectory = appsDirectory
             .appendingPathComponent(
-                app.sandboxFolderName,
+                sandboxFolderName,
                 isDirectory: true
             )
         
-        defer {
-            try? fileManager.removeItem(at: stagedDataDirectory)
-        }
+        let appDataDirectory = dataDirectory
+            .appendingPathComponent(
+                sandboxFolderName,
+                isDirectory: true
+            )
         
-        try fileManager.moveItem(
-            at: stagedDataDirectory,
-            to: stagingDirectory
-        )
+        // Keep a backup of the previous bundle during overwrite
+        // so rollback never touches sandbox data.
         
-        var didBackup = false
+        let backupBundleDirectory = stagingDirectory
+            .appendingPathComponent(
+                "backup_\(sandboxFolderName)",
+                isDirectory: true
+            )
+        
+        var didBackupExistingBundle = false
         
         do {
             
-            if fileManager.fileExists(atPath: dataDirectory.path) {
+            if isOverwriting,
+               fm.fileExists(atPath: appContainerDirectory.path) {
                 
-                try fileManager.moveItem(
-                    at: dataDirectory,
-                    to: backupDirectory
+                try fm.moveItem(
+                    at: appContainerDirectory,
+                    to: backupBundleDirectory
                 )
                 
-                didBackup = true
+                didBackupExistingBundle = true
             }
             
-            try fileManager.moveItem(
-                at: stagingDirectory,
-                to: dataDirectory
+            try fm.createDirectory(
+                at: appContainerDirectory,
+                withIntermediateDirectories: true
             )
             
-            if didBackup {
-                try? fileManager.removeItem(at: backupDirectory)
+            // MARK: Copy App Bundle
+            
+            let destinationAppURL = appContainerDirectory
+                .appendingPathComponent(
+                    sourceAppURL.lastPathComponent,
+                    isDirectory: true
+                )
+            
+            try fm.copyItem(
+                at: sourceAppURL,
+                to: destinationAppURL
+            )
+            
+            // MARK: Validate Executable
+            
+            let executableURL = destinationAppURL
+                .appendingPathComponent(
+                    executableName,
+                    isDirectory: false
+                )
+            
+            guard fm.fileExists(
+                atPath: executableURL.path
+            ) else {
+                
+                throw ContainerError.executableNotFound(
+                    executableURL.path
+                )
             }
+            
+            // MARK: Create or Preserve Isolated Data Directories
+            
+            try Self.createIsolatedDataDirectories(
+                for: app,
+                dataRootURL: dataDirectory,
+                fileManager: fm
+            )
+            
+            // Remove backup after the new bundle
+            // and executable are verified.
+            
+            if didBackupExistingBundle {
+                
+                try? fm.removeItem(
+                    at: backupBundleDirectory
+                )
+            }
+            
+            // Clean up stale bundle folders from extra duplicate records
+            // with the same Bundle ID, while leaving sandbox data intact.
+            
+            for duplicate in matchingApps
+            where duplicate.sandboxFolderName != sandboxFolderName {
+                
+                if fm.fileExists(
+                    atPath: duplicate.bundleURL.path
+                ) {
+                    
+                    try? fm.removeItem(
+                        at: duplicate.bundleURL
+                    )
+                }
+            }
+            
+            return app
             
         } catch {
             
-            try? fileManager.removeItem(at: dataDirectory)
+            try? fm.removeItem(
+                at: appContainerDirectory
+            )
             
-            if didBackup,
-               fileManager.fileExists(atPath: backupDirectory.path) {
+            if didBackupExistingBundle,
+               fm.fileExists(atPath: backupBundleDirectory.path) {
                 
-                try? fileManager.moveItem(
-                    at: backupDirectory,
-                    to: dataDirectory
+                try? fm.moveItem(
+                    at: backupBundleDirectory,
+                    to: appContainerDirectory
+                )
+                
+            } else if !isOverwriting {
+                
+                // Only clean up newly created sandbox data
+                // on a brand-new installation failure.
+                
+                try? fm.removeItem(
+                    at: appDataDirectory
                 )
             }
             
             throw error
         }
+        
+    }.value
+    
+    // MARK: Update Store (Replace Duplicate Bundle IDs)
+    
+    installedApps.removeAll {
+        $0.bundleIdentifier == newApp.bundleIdentifier
     }
     
-    // MARK: App Lookup
+    installedApps.append(newApp)
     
-    func app(
-        withID id: UUID
-    ) -> InstalledApp? {
+    saveInstalledApps()
+    
+    return newApp
+}
+
+// MARK: App Removal
+
+
+// MARK: App Removal
+
+func deleteApp(
+    _ app: InstalledApp
+) throws {
+    
+    let appDirectory = app.bundleURL
+    let dataDirectory = app.dataURL
+    
+    // Remove this Guest App's UserDefaults before deleting its data.
+    clearGuestUserDefaults(for: app)
+    
+    if fileManager.fileExists(
+        atPath: appDirectory.path
+    ) {
         
-        installedApps.first {
-            $0.id == id
-        }
+        try fileManager.removeItem(
+            at: appDirectory
+        )
     }
     
-    func app(
-        withBundleIdentifier identifier: String
-    ) -> InstalledApp? {
+    if fileManager.fileExists(
+        atPath: dataDirectory.path
+    ) {
         
-        installedApps.first {
-            $0.bundleIdentifier == identifier
-        }
+        try fileManager.removeItem(
+            at: dataDirectory
+        )
     }
     
-    // MARK: Bundle Discovery
+    installedApps.removeAll {
+        $0.id == app.id
+    }
     
-    nonisolated private static func locateAppBundle(
-        in extractedRoot: URL,
-        fileManager: FileManager
-    ) -> URL? {
+    saveInstalledApps()
+}
+
+
+// MARK: Reset App Data
+
+func resetAppData(
+    _ app: InstalledApp
+) throws {
+    
+    let dataDirectory = app.dataURL
+    
+    let stagingDirectory = temporaryRootURL
+        .appendingPathComponent(
+            "reset_\(UUID().uuidString)",
+            isDirectory: true
+        )
+    
+    let backupDirectory = temporaryRootURL
+        .appendingPathComponent(
+            "backup_\(UUID().uuidString)",
+            isDirectory: true
+        )
+    
+    defer {
+        try? fileManager.removeItem(at: stagingDirectory)
+        try? fileManager.removeItem(at: backupDirectory)
+    }
+    
+    try Self.createIsolatedDataDirectories(
+        for: app,
+        dataRootURL: temporaryRootURL,
+        fileManager: fileManager
+    )
+    
+    let stagedDataDirectory = temporaryRootURL
+        .appendingPathComponent(
+            app.sandboxFolderName,
+            isDirectory: true
+        )
+    
+    defer {
+        try? fileManager.removeItem(at: stagedDataDirectory)
+    }
+    
+    try fileManager.moveItem(
+        at: stagedDataDirectory,
+        to: stagingDirectory
+    )
+    
+    var didBackup = false
+    
+    do {
         
-        let payloadURL = extractedRoot
-            .appendingPathComponent(
-                "Payload",
-                isDirectory: true
+        if fileManager.fileExists(atPath: dataDirectory.path) {
+            
+            try fileManager.moveItem(
+                at: dataDirectory,
+                to: backupDirectory
             )
-        
-        if let result = findFirstAppBundle(
-            in: payloadURL,
-            fileManager: fileManager
-        ) {
             
-            return result
+            didBackup = true
         }
         
-        guard let enumerator = fileManager.enumerator(
-            at: extractedRoot,
-            includingPropertiesForKeys: [
-                .isDirectoryKey
-            ],
-            options: [
-                .skipsHiddenFiles
-            ]
-        ) else {
-            
-            return nil
+        try fileManager.moveItem(
+            at: stagingDirectory,
+            to: dataDirectory
+        )
+        
+        if didBackup {
+            try? fileManager.removeItem(at: backupDirectory)
         }
         
-        for case let itemURL as URL in enumerator {
+    } catch {
+        
+        try? fileManager.removeItem(at: dataDirectory)
+        
+        if didBackup,
+           fileManager.fileExists(atPath: backupDirectory.path) {
             
-            if itemURL.lastPathComponent == "__MACOSX" {
-                enumerator.skipDescendants()
-                continue
-            }
-            
-            guard itemURL.pathExtension.lowercased() == "app" else {
-                continue
-            }
-            
-            var isDirectory: ObjCBool = false
-            
-            if fileManager.fileExists(
-                atPath: itemURL.path,
-                isDirectory: &isDirectory
-            ), isDirectory.boolValue {
-                
-                return itemURL
-            }
+            try? fileManager.moveItem(
+                at: backupDirectory,
+                to: dataDirectory
+            )
         }
+        
+        throw error
+    }
+}
+
+// MARK: App Lookup
+
+func app(
+    withID id: UUID
+) -> InstalledApp? {
+    
+    installedApps.first {
+        $0.id == id
+    }
+}
+
+func app(
+    withBundleIdentifier identifier: String
+) -> InstalledApp? {
+    
+    installedApps.first {
+        $0.bundleIdentifier == identifier
+    }
+}
+
+// MARK: Bundle Discovery
+
+nonisolated private static func locateAppBundle(
+    in extractedRoot: URL,
+    fileManager: FileManager
+) -> URL? {
+    
+    let payloadURL = extractedRoot
+        .appendingPathComponent(
+            "Payload",
+            isDirectory: true
+        )
+    
+    if let result = findFirstAppBundle(
+        in: payloadURL,
+        fileManager: fileManager
+    ) {
+        
+        return result
+    }
+    
+    guard let enumerator = fileManager.enumerator(
+        at: extractedRoot,
+        includingPropertiesForKeys: [
+            .isDirectoryKey
+        ],
+        options: [
+            .skipsHiddenFiles
+        ]
+    ) else {
         
         return nil
     }
     
-    nonisolated private static func findFirstAppBundle(
-        in directoryURL: URL,
-        fileManager: FileManager
-    ) -> URL? {
+    for case let itemURL as URL in enumerator {
+        
+        if itemURL.lastPathComponent == "__MACOSX" {
+            enumerator.skipDescendants()
+            continue
+        }
+        
+        guard itemURL.pathExtension.lowercased() == "app" else {
+            continue
+        }
         
         var isDirectory: ObjCBool = false
         
-        guard fileManager.fileExists(
-            atPath: directoryURL.path,
+        if fileManager.fileExists(
+            atPath: itemURL.path,
             isDirectory: &isDirectory
-        ), isDirectory.boolValue else {
+        ), isDirectory.boolValue {
             
-            return nil
+            return itemURL
         }
-        
-        guard let items = try? fileManager.contentsOfDirectory(
-            at: directoryURL,
-            includingPropertiesForKeys: [
-                .isDirectoryKey
-            ],
-            options: [
-                .skipsHiddenFiles
-            ]
-        ) else {
-            
-            return nil
-        }
-        
-        for item in items {
-            
-            guard item.lastPathComponent != "__MACOSX",
-                  item.pathExtension.lowercased() == "app" else {
-                
-                continue
-            }
-            
-            var itemIsDirectory: ObjCBool = false
-            
-            if fileManager.fileExists(
-                atPath: item.path,
-                isDirectory: &itemIsDirectory
-            ), itemIsDirectory.boolValue {
-                
-                return item
-            }
-        }
+    }
+    
+    return nil
+}
+
+nonisolated private static func findFirstAppBundle(
+    in directoryURL: URL,
+    fileManager: FileManager
+) -> URL? {
+    
+    var isDirectory: ObjCBool = false
+    
+    guard fileManager.fileExists(
+        atPath: directoryURL.path,
+        isDirectory: &isDirectory
+    ), isDirectory.boolValue else {
         
         return nil
     }
     
-    // MARK: Isolated Data Directories
-    
-    nonisolated private static func createIsolatedDataDirectories(
-        for app: InstalledApp,
-        dataRootURL: URL,
-        fileManager: FileManager
-    ) throws {
-        
-        let baseDataDirectory = dataRootURL
-            .appendingPathComponent(
-                app.sandboxFolderName,
-                isDirectory: true
-            )
-        
-        let libraryDirectory = baseDataDirectory
-            .appendingPathComponent(
-                "Library",
-                isDirectory: true
-            )
-        
-        let directories = [
-            
-            baseDataDirectory,
-            
-            baseDataDirectory.appendingPathComponent(
-                "Documents",
-                isDirectory: true
-            ),
-            
-            libraryDirectory,
-            
-            baseDataDirectory.appendingPathComponent(
-                "tmp",
-                isDirectory: true
-            ),
-            
-            libraryDirectory.appendingPathComponent(
-                "Caches",
-                isDirectory: true
-            ),
-            
-            libraryDirectory.appendingPathComponent(
-                "Preferences",
-                isDirectory: true
-            )
+    guard let items = try? fileManager.contentsOfDirectory(
+        at: directoryURL,
+        includingPropertiesForKeys: [
+            .isDirectoryKey
+        ],
+        options: [
+            .skipsHiddenFiles
         ]
+    ) else {
         
-        for directory in directories {
+        return nil
+    }
+    
+    for item in items {
+        
+        guard item.lastPathComponent != "__MACOSX",
+              item.pathExtension.lowercased() == "app" else {
             
-            try fileManager.createDirectory(
-                at: directory,
-                withIntermediateDirectories: true
-            )
+            continue
+        }
+        
+        var itemIsDirectory: ObjCBool = false
+        
+        if fileManager.fileExists(
+            atPath: item.path,
+            isDirectory: &itemIsDirectory
+        ), itemIsDirectory.boolValue {
+            
+            return item
         }
     }
     
-    // MARK: Persistence
+    return nil
+}
+
+// MARK: Isolated Data Directories
+
+nonisolated private static func createIsolatedDataDirectories(
+    for app: InstalledApp,
+    dataRootURL: URL,
+    fileManager: FileManager
+) throws {
     
-    private func saveInstalledApps() {
+    let baseDataDirectory = dataRootURL
+        .appendingPathComponent(
+            app.sandboxFolderName,
+            isDirectory: true
+        )
+    
+    let libraryDirectory = baseDataDirectory
+        .appendingPathComponent(
+            "Library",
+            isDirectory: true
+        )
+    
+    let directories = [
         
-        do {
-            
-            try fileManager.createDirectory(
-                at: paths.metaDataURL,
-                withIntermediateDirectories: true
-            )
-            
-            let data = try JSONEncoder().encode(
-                installedApps
-            )
-            
-            try data.write(
-                to: metadataURL,
-                options: .atomic
-            )
-            
-        } catch {
-            
-            NSLog(
-                "[ContainerStore] Save failed: %@",
-                error.localizedDescription
-            )
-        }
+        baseDataDirectory,
+        
+        baseDataDirectory.appendingPathComponent(
+            "Documents",
+            isDirectory: true
+        ),
+        
+        libraryDirectory,
+        
+        baseDataDirectory.appendingPathComponent(
+            "tmp",
+            isDirectory: true
+        ),
+        
+        libraryDirectory.appendingPathComponent(
+            "Caches",
+            isDirectory: true
+        ),
+        
+        libraryDirectory.appendingPathComponent(
+            "Preferences",
+            isDirectory: true
+        )
+    ]
+    
+    for directory in directories {
+        
+        try fileManager.createDirectory(
+            at: directory,
+            withIntermediateDirectories: true
+        )
+    }
+}
+
+// MARK: Persistence
+
+private func saveInstalledApps() {
+    
+    do {
+        
+        try fileManager.createDirectory(
+            at: paths.metaDataURL,
+            withIntermediateDirectories: true
+        )
+        
+        let data = try JSONEncoder().encode(
+            installedApps
+        )
+        
+        try data.write(
+            to: metadataURL,
+            options: .atomic
+        )
+        
+    } catch {
+        
+        NSLog(
+            "[ContainerStore] Save failed: %@",
+            error.localizedDescription
+        )
+    }
+}
+
+private func loadInstalledApps() {
+    
+    guard fileManager.fileExists(
+        atPath: metadataURL.path
+    ) else {
+        
+        installedApps = []
+        return
     }
     
-    private func loadInstalledApps() {
+    do {
         
-        guard fileManager.fileExists(
-            atPath: metadataURL.path
-        ) else {
-            
-            installedApps = []
-            return
-        }
+        let data = try Data(
+            contentsOf: metadataURL
+        )
         
-        do {
-            
-            let data = try Data(
-                contentsOf: metadataURL
-            )
-            
-            installedApps = try JSONDecoder().decode(
-                [InstalledApp].self,
-                from: data
-            )
-            
-        } catch {
-            
-            NSLog(
-                "[ContainerStore] Metadata loading failed: %@",
-                error.localizedDescription
-            )
-            
-            installedApps = []
-        }
+        installedApps = try JSONDecoder().decode(
+            [InstalledApp].self,
+            from: data
+        )
+        
+    } catch {
+        
+        NSLog(
+            "[ContainerStore] Metadata loading failed: %@",
+            error.localizedDescription
+        )
+        
+        installedApps = []
     }
+}
 }

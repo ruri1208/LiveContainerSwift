@@ -101,6 +101,9 @@ final class AppLauncher: ObservableObject {
     }
     
     private static func returnToHostFromGuest() {
+        _ = GuestBundleEnvironment.syncGuestPreferences()
+        GuestBundleEnvironment.setGuestDefaultsIsolationEnabled(false)
+        
         Task { @MainActor in
             
             let defaults = UserDefaults.standard
@@ -293,9 +296,10 @@ final class AppLauncher: ObservableObject {
         }
     }
     
+    
     /// Phase 2 (Called at the very top of ContainerEntryPoint.main() BEFORE IPAContainerApp.main()):
     /// Sets up sandbox environment, swizzles Bundle.main, dlopens dependencies & executable, and invokes entry point once.
-    nonisolated static func launchPendingGuestAtProcessEntry() -> Bool {
+     nonisolated static func launchPendingGuestAtProcessEntry() -> Bool {
         let defaults = UserDefaults.standard
         guard let bundlePath = defaults.string(forKey: pendingBundlePathKey),
               !bundlePath.isEmpty,
@@ -312,25 +316,25 @@ final class AppLauncher: ObservableObject {
         let hostBundleURL = Bundle.main.bundleURL.standardizedFileURL
         let hostBundleIdentifier = Bundle.main.bundleIdentifier ?? ""
         
-       
         // Resolve the current Host Tweak directory.
         // Always use the Documents-based ContainerPaths root.
         // Preserve the Host Tweak directory before Guest Bundle swizzling.
         let hostTweaksDirectory = ContainerPaths.shared.tweaksURL
             .standardizedFileURL
         
-        defaults.set(
-            hostTweaksDirectory.path,
-            forKey: "com.ruri.livecontainer.hostTweaksDir"
-        )
-
-        
         if !hostBundleIdentifier.isEmpty {
+            defaults.set(
+                hostTweaksDirectory.path,
+                forKey: "\(hostBundleIdentifier).hostTweaksDir"
+            )
             defaults.set(
                 hostBundleIdentifier,
                 forKey: hostBundleIdentifierKey
             )
             defaults.synchronize()
+            GuestBundleEnvironment.configureHostReservedPrefix(
+                hostBundleIdentifier: hostBundleIdentifier
+            )
         }
         
         // Clear launch flags immediately so a failed guest launch does not boot-loop.
@@ -357,6 +361,21 @@ final class AppLauncher: ObservableObject {
             return false
         }
         
+        let guestBundleID: String = {
+            let guestInfoURL = bundleURL.appendingPathComponent("Info.plist", isDirectory: false)
+            if let data = try? Data(contentsOf: guestInfoURL),
+               let plist = try? PropertyListSerialization.propertyList(
+                from: data,
+                options: [],
+                format: nil
+               ) as? [String: Any],
+               let bid = plist["CFBundleIdentifier"] as? String,
+               !bid.isEmpty {
+                return bid
+            }
+            return Bundle(url: bundleURL)?.bundleIdentifier ?? ""
+        }()
+        
         do {
             try GuestBundleEnvironment.applyPaths(
                 bundleURL: bundleURL,
@@ -364,9 +383,18 @@ final class AppLauncher: ObservableObject {
                 tmpPath: tmpPath
             )
             
+            if !guestBundleID.isEmpty {
+                GuestBundleEnvironment.configurePreferencesIsolation(
+                    dataPath: dataPath,
+                    bundleURL: bundleURL,
+                    guestBundleIdentifier: guestBundleID
+                )
+            }
+            
             // Install Guest File Picker compatibility hooks before Bundle.main
             // is switched and before Guest executable loading.
-            if defaults.bool(forKey: "com.ruri.livecontainer.fixFilePicker") {
+            if !hostBundleIdentifier.isEmpty,
+               defaults.bool(forKey: "\(hostBundleIdentifier).fixFilePicker") {
                 GuestFilePickerFix.install()
             }
             
@@ -705,7 +733,29 @@ private enum GuestBundleEnvironment {
     
     private static var activeGuestBundle: Bundle?
     private static var swizzledMain = false
+    private static var swizzledDefaults = false
+    private static var guestDefaultsIsolationEnabled = false
     
+    private static var guestUserDefaults: UserDefaults?
+    private static var hostReservedPrefixes: [String] = {
+        if let bundleID = Bundle.main.bundleIdentifier, !bundleID.isEmpty {
+            return [bundleID.hasSuffix(".") ? bundleID : "\(bundleID)."]
+        }
+        return []
+    }()
+    private static let preferencesQueue = DispatchQueue(
+        label: {
+            let baseID = Bundle.main.bundleIdentifier ?? ProcessInfo.processInfo.processName
+            return "\(baseID).guestPreferences"
+        }()
+    )
+    private static let hostReservedKeys: Set<String> = [
+        "com.ruri.livecontainer.hostBundleIdentifier",
+        "com.ruri.livecontainer.pendingGuestBundlePath",
+        "com.ruri.livecontainer.pendingGuestExecutableName",
+        "com.ruri.livecontainer.pendingGuestDataPath",
+        "com.ruri.livecontainer.pendingGuestTmpPath"
+    ]
     static func applyPaths(
         bundleURL: URL,
         dataPath: String?,
@@ -746,6 +796,76 @@ private enum GuestBundleEnvironment {
         setenv("TMPDIR", resolvedTmpURL.path, 1)
     }
     
+    static func configureHostReservedPrefix(hostBundleIdentifier: String) {
+        let trimmed = hostBundleIdentifier.trimmingCharacters(in: .whitespacesAndNewlines)
+        preferencesQueue.sync {
+            guard !trimmed.isEmpty else {
+                hostReservedPrefixes = []
+                return
+            }
+            let dynamicPrefix = trimmed.hasSuffix(".") ? trimmed : "\(trimmed)."
+            hostReservedPrefixes = [dynamicPrefix]
+        }
+    }
+    
+    static func configurePreferencesIsolation(
+        dataPath: String?,
+        bundleURL: URL,
+        guestBundleIdentifier: String
+    ) {
+        let resolvedDataURL: URL
+        if let dataPath, !dataPath.isEmpty {
+            resolvedDataURL = URL(fileURLWithPath: dataPath, isDirectory: true)
+        } else {
+            resolvedDataURL = bundleURL.deletingLastPathComponent().appendingPathComponent("Data", isDirectory: true)
+        }
+        
+        let guestPreferencesDir = resolvedDataURL
+            .appendingPathComponent("Library", isDirectory: true)
+            .appendingPathComponent("Preferences", isDirectory: true)
+        
+        try? FileManager.default.createDirectory(
+            at: guestPreferencesDir,
+            withIntermediateDirectories: true
+        )
+        
+        let bundleID = guestBundleIdentifier.isEmpty
+        ? (Bundle(url: bundleURL)?.bundleIdentifier ?? "")
+        : guestBundleIdentifier
+        
+        guard !bundleID.isEmpty,
+              let suiteDefaults = UserDefaults(suiteName: bundleID) else {
+            preferencesQueue.sync {
+                guestUserDefaults = nil
+                guestDefaultsIsolationEnabled = false
+            }
+            return
+        }
+        
+        preferencesQueue.sync {
+            guestUserDefaults = suiteDefaults
+            guestDefaultsIsolationEnabled = true
+        }
+        
+        installUserDefaultsSwizzleIfNeeded()
+    }
+    
+    static func setGuestDefaultsIsolationEnabled(_ enabled: Bool) {
+        preferencesQueue.sync {
+            guestDefaultsIsolationEnabled = enabled && (guestUserDefaults != nil)
+        }
+    }
+    
+    private static func isHostReservedKey(_ key: String) -> Bool {
+        if hostReservedKeys.contains(key) {
+            return true
+        }
+        
+        return hostReservedPrefixes.contains { prefix in
+            key.hasPrefix(prefix)
+        }
+    }
+    
     static func switchMainBundle(to bundleURL: URL) {
         guard let bundle = Bundle(url: bundleURL) else { return }
         activeGuestBundle = bundle
@@ -761,6 +881,93 @@ private enum GuestBundleEnvironment {
     
     static func currentBundle() -> Bundle? {
         activeGuestBundle
+    }
+    
+    private static func installUserDefaultsSwizzleIfNeeded() {
+        guard !swizzledDefaults else { return }
+        swizzledDefaults = true
+        
+        let origObjSel = #selector(UserDefaults.object(forKey:))
+        let swizObjSel = #selector(UserDefaults.lc_object(forKey:))
+        if let origObj = class_getInstanceMethod(UserDefaults.self, origObjSel),
+           let swizObj = class_getInstanceMethod(UserDefaults.self, swizObjSel) {
+            method_exchangeImplementations(origObj, swizObj)
+        }
+        
+        let origSetSel = #selector(UserDefaults.set(_:forKey:) as (UserDefaults) -> (Any?, String) -> Void)
+        let swizSetSel = #selector(UserDefaults.lc_set(_:forKey:))
+        if let origSet = class_getInstanceMethod(UserDefaults.self, origSetSel),
+           let swizSet = class_getInstanceMethod(UserDefaults.self, swizSetSel) {
+            method_exchangeImplementations(origSet, swizSet)
+        }
+        
+        let origRemSel = #selector(UserDefaults.removeObject(forKey:))
+        let swizRemSel = #selector(UserDefaults.lc_removeObject(forKey:))
+        if let origRem = class_getInstanceMethod(UserDefaults.self, origRemSel),
+           let swizRem = class_getInstanceMethod(UserDefaults.self, swizRemSel) {
+            method_exchangeImplementations(origRem, swizRem)
+        }
+        
+        let origSyncSel = #selector(UserDefaults.synchronize)
+        let swizSyncSel = #selector(UserDefaults.lc_synchronize)
+        if let origSync = class_getInstanceMethod(UserDefaults.self, origSyncSel),
+           let swizSync = class_getInstanceMethod(UserDefaults.self, swizSyncSel) {
+            method_exchangeImplementations(origSync, swizSync)
+        }
+    }
+    
+    fileprivate static func targetGuestDefaults(forKey key: String) -> UserDefaults? {
+        preferencesQueue.sync {
+            guard guestDefaultsIsolationEnabled,
+                  !isHostReservedKey(key) else {
+                return nil
+            }
+            return guestUserDefaults
+        }
+    }
+    
+    fileprivate static func syncGuestPreferences() -> Bool {
+        let target: UserDefaults? = preferencesQueue.sync {
+            guard guestDefaultsIsolationEnabled else { return nil }
+            return guestUserDefaults
+        }
+        guard let target else { return false }
+        return target.lc_synchronize()
+    }
+}
+
+private extension UserDefaults {
+    @objc func lc_object(forKey defaultName: String) -> Any? {
+        if let guestDefaults = GuestBundleEnvironment.targetGuestDefaults(forKey: defaultName),
+           self !== guestDefaults {
+            return guestDefaults.lc_object(forKey: defaultName)
+        }
+        return lc_object(forKey: defaultName)
+    }
+    
+    @objc func lc_set(_ value: Any?, forKey defaultName: String) {
+        if let guestDefaults = GuestBundleEnvironment.targetGuestDefaults(forKey: defaultName),
+           self !== guestDefaults {
+            guestDefaults.lc_set(value, forKey: defaultName)
+            return
+        }
+        lc_set(value, forKey: defaultName)
+    }
+    
+    @objc func lc_removeObject(forKey defaultName: String) {
+        if let guestDefaults = GuestBundleEnvironment.targetGuestDefaults(forKey: defaultName),
+           self !== guestDefaults {
+            guestDefaults.lc_removeObject(forKey: defaultName)
+            return
+        }
+        lc_removeObject(forKey: defaultName)
+    }
+    
+    @objc func lc_synchronize() -> Bool {
+        if GuestBundleEnvironment.syncGuestPreferences() {
+            return true
+        }
+        return lc_synchronize()
     }
 }
 

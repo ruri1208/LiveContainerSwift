@@ -34,21 +34,34 @@ struct P12ImportResult {
     static func extractAppleID(from text: String?) -> String? {
         guard let text, !text.isEmpty else { return nil }
         
+        let emailPattern = #"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}"#
+        let sanitizedText: String
+        if let emailRegex = try? NSRegularExpression(pattern: emailPattern, options: []) {
+            let fullRange = NSRange(text.startIndex..<text.endIndex, in: text)
+            sanitizedText = emailRegex.stringByReplacingMatches(in: text, options: [], range: fullRange, withTemplate: " ")
+        } else {
+            sanitizedText = text
+        }
+        
+        guard !sanitizedText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            return nil
+        }
+        
         let patterns = [
             #"(?:iPhone|Apple)\s+(?:Developer|Distribution)[^:\n]*:\s*([A-Za-z0-9]{10})"#,
             #"\(([A-Za-z0-9]{10})\)"#,
-            #"\b([A-Za-z0-9]{10})\b"#
+            #"(?<![A-Za-z0-9@._%+-])([A-Za-z0-9]{10})(?![A-Za-z0-9@._%+-])"#
         ]
         
         for pattern in patterns {
             guard let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) else {
                 continue
             }
-            let range = NSRange(text.startIndex..<text.endIndex, in: text)
-            if let match = regex.firstMatch(in: text, range: range),
+            let range = NSRange(sanitizedText.startIndex..<sanitizedText.endIndex, in: sanitizedText)
+            if let match = regex.firstMatch(in: sanitizedText, range: range),
                match.numberOfRanges > 1,
-               let r = Range(match.range(at: 1), in: text) {
-                return String(text[r])
+               let r = Range(match.range(at: 1), in: sanitizedText) {
+                return String(sanitizedText[r])
             }
         }
         return nil

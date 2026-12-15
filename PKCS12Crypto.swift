@@ -1,9 +1,6 @@
-
-
 import CommonCrypto
 import CryptoKit
 import Foundation
-import SwiftASN1
 
 struct PKCS12Password {
     let utf8: [CChar]
@@ -25,15 +22,15 @@ extension PKCS12Parser {
         let cipher: CBCCipher
         var key: Data
         let iv: Data
-        if oid == "1.2.840.113549.1.5.13" { // PBES2
+        if oid.rawValue == "1.2.840.113549.1.5.13" { // PBES2
             let fields = try parameters.sequence(minimum: 2)
             let (kdfOID, kdfParameters) = try fields[0].algorithmIdentifier()
-            guard kdfOID == "1.2.840.113549.1.5.12", let kdfParameters else {
+            guard kdfOID.rawValue == "1.2.840.113549.1.5.12", let kdfParameters else {
                 throw PKCS12Error.unsupportedFormat
             }
             let kdf = try kdfParameters.sequence(minimum: 2)
             let (cipherOID, cipherParameters) = try fields[1].algorithmIdentifier()
-            switch cipherOID {
+            switch cipherOID.rawValue {
             case "2.16.840.1.101.3.4.1.2": cipher = .aes128
             case "2.16.840.1.101.3.4.1.22": cipher = .aes192
             case "2.16.840.1.101.3.4.1.42": cipher = .aes256
@@ -45,15 +42,15 @@ extension PKCS12Parser {
             
             var optionalFields = kdf.dropFirst(2)
             if let length = optionalFields.first, length.identifier == .integer {
-                guard try Int(berEncoded: length) == cipher.keyLength else { throw PKCS12Error.invalidStructure }
+                guard try DER.intValue(length) == cipher.keyLength else { throw PKCS12Error.invalidStructure }
                 optionalFields = optionalFields.dropFirst()
             }
             guard optionalFields.count <= 1 else { throw PKCS12Error.invalidStructure }
-            let prf = try optionalFields.first.map { try Digest(prfOID: $0.algorithmIdentifier().0) } ?? .sha1
-            key = try pbkdf2(password: password, salt: kdf[0].octets(),
-                             rounds: iterations(kdf[1]), length: cipher.keyLength, prf: prf)
+            let prf = try optionalFields.first.map { try Digest(prfOID: try $0.algorithmIdentifier().0) } ?? .sha1
+            key = try pbkdf2(password: password, salt: try kdf[0].octets(),
+                             rounds: try iterations(kdf[1]), length: cipher.keyLength, prf: prf)
         } else {
-            switch oid {
+            switch oid.rawValue {
             case "1.2.840.113549.1.12.1.3": cipher = .tripleDES
             case "1.2.840.113549.1.12.1.4": cipher = .twoKeyTripleDES
             case "1.2.840.113549.1.12.1.5": cipher = .rc2_128
@@ -144,9 +141,9 @@ extension PKCS12Parser {
     }
     
     private static func iterations(_ node: ASN1Node) throws -> UInt32 {
-        let value = try UInt32(berEncoded: node)
-        guard (1...10_000_000).contains(value) else { throw PKCS12Error.invalidStructure }
-        return value
+        let value = try DER.intValue(node)
+        guard value >= 0, value <= 10_000_000 else { throw PKCS12Error.invalidStructure }
+        return UInt32(value)
     }
     
     private static func pbkdf2(password: PKCS12Password, salt: Data, rounds: UInt32,
@@ -155,8 +152,8 @@ extension PKCS12Parser {
         let status = password.utf8.withUnsafeBufferPointer { passwordBytes in
             salt.withUnsafeBytes { saltBytes in
                 key.withUnsafeMutableBytes { output in
-                    CCKeyDerivationPBKDF(CCPBKDFAlgorithm(kCCPBKDF2), passwordBytes.baseAddress, passwordBytes.count - 1,
-                                         saltBytes.bindMemory(to: UInt8.self).baseAddress, saltBytes.count,
+                    CCKeyDerivationPBKDF(CCPBKDFAlgorithm(kCCPBKDF2), passwordBytes.baseAddress, max(0, passwordBytes.count - 1),
+                                         saltBytes.bindMemory(to: UInt8.self).baseAddress, salt.count,
                                          prf.commonCryptoPRF, rounds, output.bindMemory(to: UInt8.self).baseAddress, output.count)
                 }
             }
@@ -232,7 +229,7 @@ private enum Digest {
     case sha1, sha224, sha256, sha384, sha512
     
     init(prfOID: ASN1ObjectIdentifier) throws {
-        switch prfOID {
+        switch prfOID.rawValue {
         case "1.2.840.113549.2.7": self = .sha1
         case "1.2.840.113549.2.8": self = .sha224
         case "1.2.840.113549.2.9": self = .sha256
@@ -243,7 +240,7 @@ private enum Digest {
     }
     
     init(macOID: ASN1ObjectIdentifier) throws {
-        switch macOID {
+        switch macOID.rawValue {
         case "1.3.14.3.2.26": self = .sha1
         case "2.16.840.1.101.3.4.2.4": self = .sha224
         case "2.16.840.1.101.3.4.2.1": self = .sha256

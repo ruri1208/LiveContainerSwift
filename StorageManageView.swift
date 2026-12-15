@@ -55,7 +55,7 @@ struct StorageManageView: View {
             .padding(.bottom, 36)
         }
         .background(Color(uiColor: .systemGroupedBackground))
-        .navigationTitle("Sandbox Storage")
+        .navigationTitle("Storages")
         .navigationBarTitleDisplayMode(.large)
         .tint(accentColor)
         .task(id: store.installedApps.map(\.id)) {

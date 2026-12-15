@@ -29,7 +29,10 @@ struct ContentView: View {
     
     @State private var isImportingIPA = false
     @State private var isWorking = false
-    
+    @State private var pendingIPAOriginalBundleIdentifier = ""
+    @State private var pendingIPAURL: URL?
+    @State private var showInstallConfirmation = false
+    @State private var pendingIPASecurityAccess = false
     @State private var isSelecting = false
     @State private var selectedAppIDs: Set<InstalledApp.ID> = []
     @State private var showBatchDeleteConfirmation = false
@@ -80,7 +83,7 @@ struct ContentView: View {
         NavigationStack {
             mainScrollView
                 .background(Color(uiColor: .systemGroupedBackground))
-                .navigationTitle("Container")
+                .navigationTitle("Apps")
                 .navigationBarTitleDisplayMode(.large)
                 .toolbar { containerToolbarContent }
                 .toolbarBackground(.visible, for: .navigationBar)
@@ -105,6 +108,20 @@ struct ContentView: View {
                         onSearchConfirmed: applySearchQuery
                     )
                 )
+        }
+        .fullScreenCover(isPresented: $showInstallConfirmation) {
+            InstallConfirmationView(
+                onReplace: {
+                    installPendingIPA(asSeparateInstance: false)
+                },
+                onSeparate: { suffix in
+                    installPendingIPA(customBundleSuffix: suffix)
+                },
+                onCancel: {
+                    cancelPendingIPAImport()
+                },
+                originalBundleIdentifier: pendingIPAOriginalBundleIdentifier
+            )
         }
         .tint(accentColor)
     }
@@ -290,40 +307,28 @@ struct ContentView: View {
             return "\(selectedAppIDs.count) selected"
         }
         if displayedApps.count == store.installedApps.count {
-            return "\(store.installedApps.count) apps in container"
+            return "\(store.installedApps.count) apps saved"
         }
         return "Showing \(displayedApps.count) of \(store.installedApps.count) apps"
     }
     
     private var emptyInstalledAppsCard: some View {
-        VStack(spacing: 14) {
+        VStack(spacing: 8) {
             Image(systemName: "square.stack.3d.up")
-                .font(.system(size: 38))
+                .font(.system(size: 26))
                 .foregroundStyle(.secondary)
             
-            Text("No Installed Apps")
-                .font(.headline)
-            
-            Text("Import an IPA to get started.")
-                .font(.subheadline)
-                .foregroundStyle(.secondary)
-            
-            Button {
-                isImportingIPA = true
-            } label: {
-                Label(
-                    "Import IPA",
-                    systemImage: "plus"
-                )
+            Text("No Apps")
                 .font(.subheadline.weight(.semibold))
-                .padding(.horizontal, 8)
-            }
-            .buttonStyle(.borderedProminent)
-            .padding(.top, 4)
-            .disabled(isWorking)
+            
+            Text("Tap + to import an IPA to get started.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .multilineTextAlignment(.center)
         }
         .frame(maxWidth: .infinity)
-        .padding(.vertical, 38)
+        .padding(.vertical, 32)
+        .padding(.horizontal, 16)
         .background(cardBackground())
     }
     
@@ -491,7 +496,36 @@ struct ContentView: View {
             return false
         }
     }
-    
+    private func installPendingIPA(
+        customBundleSuffix: String
+    ) {
+        guard let url = pendingIPAURL else { return }
+        
+        showInstallConfirmation = false
+        isWorking = true
+        
+        Task {
+            defer {
+                if pendingIPASecurityAccess {
+                    url.stopAccessingSecurityScopedResource()
+                }
+                
+                pendingIPASecurityAccess = false
+                pendingIPAURL = nil
+                pendingIPAOriginalBundleIdentifier = ""
+                isWorking = false
+            }
+            
+            do {
+                _ = try await store.installIPA(
+                    from: url,
+                    customBundleSuffix: customBundleSuffix
+                )
+            } catch {
+                presentError(error)
+            }
+        }
+    }
     // MARK: - Selection & Search Helpers
     
     private func toggleAppSelection(_ app: InstalledApp) {
@@ -537,29 +571,143 @@ struct ContentView: View {
                 return
             }
             
-            isWorking = true
+            let didAccess = url.startAccessingSecurityScopedResource()
             
-            Task {
-                let didAccess = url.startAccessingSecurityScopedResource()
-                defer {
-                    if didAccess {
-                        url.stopAccessingSecurityScopedResource()
-                    }
-                    isWorking = false
+            guard FileManager.default.fileExists(atPath: url.path) else {
+                if didAccess {
+                    url.stopAccessingSecurityScopedResource()
                 }
                 
-                do {
-                    _ = try await store.installIPA(from: url)
-                } catch {
-                    presentError(error)
+                presentError(
+                    NSError(
+                        domain: "ContainerStore",
+                        code: 1001,
+                        userInfo: [
+                            NSLocalizedDescriptionKey:
+                                "The selected IPA file does not exist."
+                        ]
+                    )
+                )
+                return
+            }
+            
+            do {
+                let bundleIdentifier = try readIPABundleIdentifier(from: url)
+                
+                pendingIPAURL = url
+                pendingIPAOriginalBundleIdentifier = bundleIdentifier
+                pendingIPASecurityAccess = didAccess
+                showInstallConfirmation = true
+                
+            } catch {
+                if didAccess {
+                    url.stopAccessingSecurityScopedResource()
                 }
+                
+                presentError(error)
             }
             
         case .failure(let error):
             presentError(error)
         }
     }
-    
+    private func readIPABundleIdentifier(from ipaURL: URL) throws -> String {
+        let fileManager = FileManager.default
+        
+        let temporaryDirectory = fileManager.temporaryDirectory
+            .appendingPathComponent(UUID().uuidString, isDirectory: true)
+        
+        try fileManager.createDirectory(
+            at: temporaryDirectory,
+            withIntermediateDirectories: true
+        )
+        
+        defer {
+            try? fileManager.removeItem(at: temporaryDirectory)
+        }
+        
+        // Extract IPA using the existing ZIP engine.
+        let appURL = try ArchiveEngine.extractIPA(
+            at: ipaURL,
+            to: temporaryDirectory
+        )
+        
+        // Read the extracted app's Info.plist.
+        let infoPlistURL = appURL
+            .appendingPathComponent("Info.plist")
+        
+        let plistData = try Data(contentsOf: infoPlistURL)
+        
+        guard let infoDictionary = try PropertyListSerialization.propertyList(
+            from: plistData,
+            options: [],
+            format: nil
+        ) as? [String: Any],
+              let bundleIdentifier = infoDictionary["CFBundleIdentifier"] as? String,
+              !bundleIdentifier.trimmingCharacters(
+                in: .whitespacesAndNewlines
+              ).isEmpty else {
+            throw NSError(
+                domain: "ContainerStore",
+                code: 1012,
+                userInfo: [
+                    NSLocalizedDescriptionKey:
+                        "Unable to read the app's Bundle Identifier."
+                ]
+            )
+        }
+        
+        return bundleIdentifier
+    }
+    private func installPendingIPA(
+        asSeparateInstance: Bool
+    ) {
+        guard let url = pendingIPAURL else {
+            return
+        }
+        
+        showInstallConfirmation = false
+        isWorking = true
+        
+        Task {
+            defer {
+                
+                if pendingIPASecurityAccess {
+                    url.stopAccessingSecurityScopedResource()
+                }
+                
+                pendingIPASecurityAccess = false
+                pendingIPAURL = nil
+                pendingIPAOriginalBundleIdentifier = ""
+                isWorking = false
+            }
+            
+            do {
+                
+                _ = try await store.installIPA(
+                    from: url,
+                    asSeparateInstance: asSeparateInstance
+                )
+                
+            } catch {
+                
+                presentError(error)
+            }
+        }
+    }
+    private func cancelPendingIPAImport() {
+        
+        if pendingIPASecurityAccess,
+           let url = pendingIPAURL {
+            
+            url.stopAccessingSecurityScopedResource()
+        }
+        
+        pendingIPASecurityAccess = false
+        pendingIPAURL = nil
+        showInstallConfirmation = false
+        pendingIPAOriginalBundleIdentifier = ""
+    }
     // MARK: - Export IPA
     
     func exportApp(_ app: InstalledApp) {
@@ -800,3 +948,302 @@ private struct ContainerPresentationModifier: ViewModifier {
         }
     }
 }
+
+
+import SwiftUI
+
+struct InstallConfirmationView: View {
+    
+    let onReplace: () -> Void
+    let onSeparate: (String) -> Void
+    let onCancel: () -> Void
+    
+    let originalBundleIdentifier: String
+    
+    @State private var customBundleSuffix = "private"
+    
+    private var normalizedSuffix: String {
+        customBundleSuffix.trimmingCharacters(
+            in: .whitespacesAndNewlines
+        )
+    }
+    
+    private var isValidSuffix: Bool {
+        normalizedSuffix.range(
+            of: "^[A-Za-z][A-Za-z0-9-]*$",
+            options: .regularExpression
+        ) != nil
+    }
+    
+    private var previewBundleIdentifier: String {
+        guard isValidSuffix else {
+            return originalBundleIdentifier
+        }
+        
+        return "\(originalBundleIdentifier).\(normalizedSuffix)"
+    }
+    
+    var body: some View {
+        
+        NavigationStack {
+            
+            ScrollView {
+                
+                VStack(spacing: 28) {
+                    
+                    // MARK: Header
+                    
+                    VStack(spacing: 16) {
+                        
+                        Image(systemName: "square.and.arrow.down.fill")
+                            .font(.system(size: 48, weight: .medium))
+                            .foregroundStyle(.tint)
+                        
+                        VStack(spacing: 10) {
+                            
+                            Text("Install App")
+                                .font(.largeTitle.bold())
+                            
+                            Text("Choose how you want to install this app.")
+                                .font(.body)
+                                .foregroundStyle(.secondary)
+                                .multilineTextAlignment(.center)
+                        }
+                    }
+                    .frame(maxWidth: .infinity)
+                    .padding(.top, 36)
+                    
+                    // MARK: Installation Options
+                    
+                    VStack(spacing: 14) {
+                        
+                        // Replace Existing App
+                        
+                        Button(action: onReplace) {
+                            
+                            HStack(spacing: 14) {
+                                
+                                Image(systemName: "arrow.triangle.2.circlepath")
+                                    .font(.title2)
+                                    .foregroundStyle(.tint)
+                                    .frame(width: 32)
+                                
+                                VStack(alignment: .leading, spacing: 6) {
+                                    
+                                    Text("Replace Existing App")
+                                        .font(.headline)
+                                        .foregroundStyle(.primary)
+                                    
+                                    Text("Keep existing app data")
+                                        .font(.subheadline)
+                                        .foregroundStyle(.secondary)
+                                }
+                                
+                                Spacer(minLength: 8)
+                                
+                                Image(systemName: "chevron.right")
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(.tertiary)
+                            }
+                            .padding(18)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .background(
+                                Color(uiColor: .secondarySystemBackground)
+                            )
+                            .clipShape(
+                                RoundedRectangle(cornerRadius: 18)
+                            )
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        
+                        // Separate Instance
+                        
+                        // MARK: Separate Instance
+                        
+                        VStack(alignment: .leading, spacing: 16) {
+                            
+                            // Header
+                            
+                            HStack(spacing: 14) {
+                                
+                                Image(systemName: "plus.app.fill")
+                                    .font(.title2)
+                                    .foregroundStyle(.tint)
+                                    .frame(width: 32)
+                                
+                                VStack(alignment: .leading, spacing: 5) {
+                                    
+                                    Text("Install as Separate App")
+                                        .font(.headline)
+                                        .foregroundStyle(.primary)
+                                    
+                                    Text("Create a new Bundle ID and isolated data")
+                                        .font(.subheadline)
+                                        .foregroundStyle(.secondary)
+                                        .fixedSize(horizontal: false, vertical: true)
+                                }
+                            }
+                            
+                            // Custom Bundle ID Suffix
+                            
+                            VStack(alignment: .leading, spacing: 8) {
+                                
+                                Text("Custom Bundle ID Suffix")
+                                    .font(.subheadline.weight(.semibold))
+                                
+                                HStack(spacing: 8) {
+                                    
+                                    TextField("private", text: $customBundleSuffix)
+                                        .font(.body.monospaced())
+                                        .textInputAutocapitalization(.never)
+                                        .autocorrectionDisabled()
+                                        .onChange(of: customBundleSuffix) { _, newValue in
+                                            
+                                            let filtered = String(
+                                                newValue.filter {
+                                                    $0.isASCII &&
+                                                    ($0.isLetter || $0.isNumber || $0 == "-")
+                                                }
+                                            )
+                                            
+                                            if filtered != newValue {
+                                                customBundleSuffix = filtered
+                                            }
+                                        }
+                                    
+                                    if !normalizedSuffix.isEmpty {
+                                        Image(
+                                            systemName: isValidSuffix
+                                            ? "checkmark.circle.fill"
+                                            : "exclamationmark.circle.fill"
+                                        )
+                                        .foregroundStyle(
+                                            isValidSuffix ? .green : .red
+                                        )
+                                    }
+                                }
+                                .padding(12)
+                                .background(
+                                    Color(uiColor: .tertiarySystemGroupedBackground)
+                                )
+                                .clipShape(
+                                    RoundedRectangle(cornerRadius: 12)
+                                )
+                                
+                                // Bundle ID Preview
+                                
+                                VStack(alignment: .leading, spacing: 5) {
+                                    
+                                    Text("Resulting Bundle ID")
+                                        .font(.caption.weight(.medium))
+                                        .foregroundStyle(.secondary)
+                                    
+                                    Text(previewBundleIdentifier)
+                                        .font(.caption.monospaced())
+                                        .foregroundStyle(
+                                            isValidSuffix ? .primary : .secondary
+                                        )
+                                        .textSelection(.enabled)
+                                        .fixedSize(horizontal: false, vertical: true)
+                                }
+                                
+                                if normalizedSuffix.isEmpty {
+                                    Text("Please enter a suffix.")
+                                        .font(.caption)
+                                        .foregroundStyle(.red)
+                                } else if !isValidSuffix {
+                                    Text("Must start with a letter and contain only letters, numbers, or hyphens.")
+                                        .font(.caption)
+                                        .foregroundStyle(.red)
+                                }
+                            }
+                            
+                            // Install Button
+                            
+                            Button {
+                                guard isValidSuffix else { return }
+                                onSeparate(normalizedSuffix)
+                            } label: {
+                                
+                                HStack {
+                                    
+                                    Spacer()
+                                    
+                                    Text("Install Separate App")
+                                        .font(.headline)
+                                    
+                                    Spacer()
+                                    
+                                    Image(systemName: "arrow.right")
+                                        .font(.subheadline.weight(.semibold))
+                                }
+                                .foregroundStyle(.white)
+                                .padding(.horizontal, 16)
+                                .padding(.vertical, 14)
+                                .background(
+                                    Color.accentColor,
+                                    in: RoundedRectangle(cornerRadius: 12)
+                                )
+                            }
+                            .buttonStyle(.plain)
+                            .disabled(!isValidSuffix)
+                            .opacity(isValidSuffix ? 1 : 0.45)
+                        }
+                        .padding(16)
+                        .background(
+                            Color(uiColor: .secondarySystemGroupedBackground)
+                        )
+                        .clipShape(
+                            RoundedRectangle(cornerRadius: 18)
+                        )
+                    }
+                    
+                    // MARK: Explanation
+                    
+                    VStack(alignment: .leading, spacing: 10) {
+                        
+                        Label(
+                            "About Separate Instances",
+                            systemImage: "info.circle"
+                        )
+                        .font(.subheadline.weight(.semibold))
+                        
+                        Text(
+                            "A separate instance uses a different Bundle ID and isolated app data. Some apps may not support multiple instances because of extensions, shared groups, or third-party services."
+                        )
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(
+                            horizontal: false,
+                            vertical: true
+                        )
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(16)
+                    .background(
+                        Color(uiColor: .secondarySystemGroupedBackground)
+                    )
+                    .clipShape(
+                        RoundedRectangle(cornerRadius: 16)
+                    )
+                }
+                .padding(.horizontal, 24)
+                .padding(.bottom, 24)
+                .frame(maxWidth: 560)
+                .frame(maxWidth: .infinity)
+            }
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                
+                ToolbarItem(placement: .topBarTrailing) {
+                    
+                    Button("Cancel", action: onCancel)
+                }
+            }
+        }
+        .interactiveDismissDisabled()
+    }
+}
+
+

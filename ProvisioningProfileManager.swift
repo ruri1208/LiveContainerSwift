@@ -389,297 +389,72 @@ final class ProvisioningProfileManager {
         return bundleIdentifier.hasPrefix(fixedPrefix)
     }
 }
-
-// MARK: - CMS Profile Reader
+ // MARK: - CMS Profile Reader
 
 private enum CMSProfileReader {
     
-    private static let signedDataOID =
-    "1.2.840.113549.1.7.2"
+    private static let signedDataOID = "1.2.840.113549.1.7.2"
     
     static func extractContent(
         from data: Data
     ) -> Data? {
-        
-        let bytes = [UInt8](data)
-        
-        guard let root = ASN1Node.parse(
-            bytes,
-            offset: 0,
-            limit: bytes.count
-        ),
-              root.tag == 0x30,
-              root.end == bytes.count else {
+        guard !data.isEmpty,
+              let root = try? ASN1Parser.parseRootNode(from: data),
+              root.identifier == .sequence else {
             return nil
         }
         
-        let rootChildren = root.children(in: bytes)
-        
-        guard rootChildren.count >= 2 else {
-            return nil
-        }
-        
-        guard rootChildren[0].objectIdentifier(
-            in: bytes
-        ) == signedDataOID else {
+        guard let rootChildren = try? root.childNodes(),
+              rootChildren.count >= 2,
+              let contentTypeOID = try? DER.oid(rootChildren[0]),
+              contentTypeOID.rawValue == signedDataOID else {
             return nil
         }
         
         let explicitSignedData = rootChildren[1]
-        
-        guard let signedData = explicitSignedData
-            .children(in: bytes)
-            .first,
-              signedData.tag == 0x30 else {
-            return nil
-        }
-        
-        let signedDataChildren = signedData.children(
-            in: bytes
-        )
-        
-        guard signedDataChildren.count >= 3 else {
+        guard let signedData = try? explicitSignedData.childNodes().first,
+              signedData.identifier == .sequence,
+              let signedDataChildren = try? signedData.childNodes(),
+              signedDataChildren.count >= 3 else {
             return nil
         }
         
         let encapsulatedContentInfo = signedDataChildren[2]
-        
-        guard encapsulatedContentInfo.tag == 0x30 else {
-            return nil
-        }
-        
-        let encapsulatedChildren =
-        encapsulatedContentInfo.children(in: bytes)
-        
-        guard encapsulatedChildren.count >= 2 else {
+        guard encapsulatedContentInfo.identifier == .sequence,
+              let encapsulatedChildren = try? encapsulatedContentInfo.childNodes(),
+              encapsulatedChildren.count >= 2 else {
             return nil
         }
         
         let explicitContent = encapsulatedChildren[1]
-        
-        guard let contentNode = explicitContent
-            .children(in: bytes)
-            .first else {
+        guard let contentNode = try? explicitContent.childNodes().first else {
             return nil
         }
         
-        return extractOctetString(
-            contentNode,
-            bytes: bytes
-        )
+        return extractOctetString(contentNode)
     }
     
     private static func extractOctetString(
-        _ node: ASN1Node,
-        bytes: [UInt8]
+        _ node: ASN1Node
     ) -> Data? {
-        
-        if node.tag == 0x04 {
-            return Data(bytes[node.contentRange])
+        if node.identifier == .octetString {
+            return Data(node.contentBytes)
         }
         
-        guard node.tag == 0x24 else {
-            return nil
-        }
-        
-        let parts = node.children(in: bytes)
-        
-        guard !parts.isEmpty else {
+        guard node.isConstructed,
+              let parts = try? node.childNodes(),
+              !parts.isEmpty else {
             return nil
         }
         
         var result = Data()
-        
         for part in parts {
-            
-            guard let content = extractOctetString(
-                part,
-                bytes: bytes
-            ) else {
+            guard let content = extractOctetString(part) else {
                 return nil
             }
-            
             result.append(content)
         }
         
         return result
-    }
-}
-
-// MARK: - ASN.1 Node
-
-private struct ASN1Node {
-    
-    let tag: UInt8
-    let contentStart: Int
-    let contentLength: Int
-    let end: Int
-    
-    var contentRange: Range<Int> {
-        contentStart..<end
-    }
-    
-    static func parse(
-        _ bytes: [UInt8],
-        offset: Int,
-        limit: Int
-    ) -> ASN1Node? {
-        
-        guard offset >= 0,
-              limit <= bytes.count,
-              offset < limit else {
-            return nil
-        }
-        
-        let tag = bytes[offset]
-        
-        guard tag & 0x1F != 0x1F else {
-            return nil
-        }
-        
-        guard offset + 1 < limit else {
-            return nil
-        }
-        
-        let firstLength = bytes[offset + 1]
-        
-        var headerLength = 2
-        var contentLength = 0
-        
-        if firstLength & 0x80 == 0 {
-            
-            contentLength = Int(firstLength)
-            
-        } else {
-            
-            let lengthBytes = Int(firstLength & 0x7F)
-            
-            guard lengthBytes > 0,
-                  lengthBytes <= MemoryLayout<Int>.size,
-                  offset + 2 + lengthBytes <= limit else {
-                return nil
-            }
-            
-            headerLength += lengthBytes
-            
-            for index in 0..<lengthBytes {
-                
-                let byte = Int(
-                    bytes[offset + 2 + index]
-                )
-                
-                guard contentLength <=
-                        (Int.max - byte) / 256 else {
-                    return nil
-                }
-                
-                contentLength =
-                contentLength * 256 + byte
-            }
-        }
-        
-        let contentStart = offset + headerLength
-        
-        guard contentLength >= 0,
-              contentStart <= limit,
-              contentLength <= limit - contentStart else {
-            return nil
-        }
-        
-        return ASN1Node(
-            tag: tag,
-            contentStart: contentStart,
-            contentLength: contentLength,
-            end: contentStart + contentLength
-        )
-    }
-    
-    func children(
-        in bytes: [UInt8]
-    ) -> [ASN1Node] {
-        
-        guard tag & 0x20 != 0 else {
-            return []
-        }
-        
-        var result: [ASN1Node] = []
-        var cursor = contentStart
-        
-        while cursor < end {
-            
-            guard let child = ASN1Node.parse(
-                bytes,
-                offset: cursor,
-                limit: end
-            ) else {
-                return []
-            }
-            
-            result.append(child)
-            cursor = child.end
-        }
-        
-        guard cursor == end else {
-            return []
-        }
-        
-        return result
-    }
-    
-    func objectIdentifier(
-        in bytes: [UInt8]
-    ) -> String? {
-        
-        guard tag == 0x06,
-              contentLength > 0 else {
-            return nil
-        }
-        
-        let values = Array(bytes[contentRange])
-        
-        guard let first = values.first else {
-            return nil
-        }
-        
-        let firstArc = min(Int(first) / 40, 2)
-        let secondArc = Int(first) - firstArc * 40
-        
-        var arcs = [
-            firstArc,
-            secondArc
-        ]
-        
-        var value: UInt64 = 0
-        var hasPendingValue = false
-        
-        for byte in values.dropFirst() {
-            
-            guard value <=
-                    (UInt64.max - UInt64(byte & 0x7F)) / 128 else {
-                return nil
-            }
-            
-            value = value * 128
-            + UInt64(byte & 0x7F)
-            
-            hasPendingValue = byte & 0x80 != 0
-            
-            if !hasPendingValue {
-                guard value <= UInt64(Int.max) else {
-                    return nil
-                }
-                
-                arcs.append(Int(value))
-                value = 0
-            }
-        }
-        
-        guard !hasPendingValue else {
-            return nil
-        }
-        
-        return arcs
-            .map(String.init)
-            .joined(separator: ".")
     }
 }

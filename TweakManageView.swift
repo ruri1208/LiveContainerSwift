@@ -432,7 +432,7 @@ struct TweakManagerView: View {
             .padding(.bottom, 36)
         }
         .background(Color(uiColor: .systemGroupedBackground))
-        .navigationTitle("Tweak Manager")
+        .navigationTitle("Tweaks")
         .navigationBarTitleDisplayMode(.large)
         .toolbar { toolbarContent }
         .toolbarBackground(.visible, for: .navigationBar)
@@ -748,8 +748,8 @@ struct TweakManagerView: View {
                 .multilineTextAlignment(.center)
         }
         .frame(maxWidth: .infinity)
-        .padding(.vertical, 30)
-        .padding(.horizontal, 17)
+        .padding(.vertical, 32)
+        .padding(.horizontal, 16)
         .background(cardBackground())
     }
     

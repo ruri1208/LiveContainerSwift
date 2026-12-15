@@ -165,7 +165,7 @@ struct IPARepoSourceView: View {
             .padding(.bottom, 36)
         }
         .background(Color(uiColor: .systemGroupedBackground))
-        .navigationTitle("IPA Sources")
+        .navigationTitle("Sources")
         .navigationBarTitleDisplayMode(.large)
         .toolbar { sourceToolbarContent }
         .toolbarBackground(.visible, for: .navigationBar)
@@ -375,16 +375,14 @@ struct IPARepoSourceView: View {
             Text("No Sources")
                 .font(.subheadline.weight(.semibold))
             
-            Text("Tap + in the top right to subscribe to a JSON source URL.")
+            Text("Tap + to subscribe to a JSON source URL.")
                 .font(.caption)
                 .foregroundStyle(.secondary)
                 .multilineTextAlignment(.center)
         }
         .frame(maxWidth: .infinity)
-        .padding(.top, 28)
-        .padding(.bottom, 28)
-        .padding(.leading, 17)
-        .padding(.trailing, 17)
+        .padding(.vertical, 32)
+        .padding(.horizontal, 16)
         .background(cardBackground())
     }
     

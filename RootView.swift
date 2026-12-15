@@ -12,7 +12,6 @@ enum ContainerRootTab: String, CaseIterable, Identifiable {
     case sources
     case tweaks
     case storage
-    case signing
     case settings
     
     var id: String { rawValue }
@@ -20,15 +19,13 @@ enum ContainerRootTab: String, CaseIterable, Identifiable {
     var title: String {
         switch self {
         case .container:
-            return "Container"
+            return "Apps"
         case .sources:
             return "Sources"
         case .tweaks:
             return "Tweaks"
         case .storage:
-            return "Storage"
-        case .signing:
-            return "Signing"
+            return "Storages"
         case .settings:
             return "Settings"
         }
@@ -44,8 +41,6 @@ enum ContainerRootTab: String, CaseIterable, Identifiable {
             return "puzzlepiece.extension"
         case .storage:
             return "internaldrive"
-        case .signing:
-            return "key.horizontal"
         case .settings:
             return "gear"
         }
@@ -79,9 +74,6 @@ struct RootView: View {
                         NavigationStack {
                             StorageManageView()
                         }
-                        
-                    case .signing:
-                        CertificateManagementView()
                         
                     case .settings:
                         NavigationStack {

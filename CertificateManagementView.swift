@@ -32,7 +32,7 @@ private struct MobileProvisionDisplayInfo: Equatable {
 struct CertificateManagementView: View {
     
     // MARK: Dependencies
-    
+    @Environment(\.dismiss) private var dismiss
     private let credentialManager = SigningCredentialManager.shared
     private let profileManager = ProvisioningProfileManager.shared
     
@@ -82,7 +82,15 @@ struct CertificateManagementView: View {
             }
             .background(Color(uiColor: .systemGroupedBackground))
             .navigationTitle("Signing Credentials")
-            .navigationBarTitleDisplayMode(.large)
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("Done") {
+                        dismiss()
+                    }
+                    .fontWeight(.semibold)
+                }
+            }
             .tint(accentColor)
             .disabled(isBusy)
             .overlay {

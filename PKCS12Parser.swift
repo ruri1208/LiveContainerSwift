@@ -1,9 +1,6 @@
-
-
 import CryptoKit
 import Foundation
 import Security
-import SwiftASN1
 
 @objc(LCPKCS12Parser)
 final class PKCS12Parser: NSObject {
@@ -18,13 +15,13 @@ final class PKCS12Parser: NSObject {
     }
     
     private static func parse(_ data: Data, password: PKCS12Password) throws -> SecIdentity {
-        let pfx = try BER.parse(Array(data)).sequence()
-        guard (2...3).contains(pfx.count), try Int(berEncoded: pfx[0]) == 3 else {
+        let pfx = try ASN1Parser.parseRootNode(from: data).sequence()
+        guard (2...3).contains(pfx.count), try DER.intValue(pfx[0]) == 3 else {
             throw PKCS12Error.invalidStructure
         }
         
         let authSafe = try contentInfo(pfx[1])
-        guard authSafe.type == "1.2.840.113549.1.7.1" else { throw PKCS12Error.unsupportedFormat }
+        guard authSafe.type == ASN1ObjectIdentifier("1.2.840.113549.1.7.1") else { throw PKCS12Error.unsupportedFormat }
         let authenticatedSafe = try authSafe.content.octets()
         if pfx.count == 3 {
             try verifyMAC(pfx[2], message: authenticatedSafe, password: password)
@@ -32,10 +29,10 @@ final class PKCS12Parser: NSObject {
         
         var keys: [SecKey] = []
         var certificates: [SecCertificate] = []
-        for entry in try BER.parse(Array(authenticatedSafe)).sequence() {
+        for entry in try ASN1Parser.parseRootNode(from: authenticatedSafe).sequence() {
             let safe = try contentInfo(entry)
             let bagData: Data
-            switch safe.type {
+            switch safe.type.rawValue {
             case "1.2.840.113549.1.7.1": // data
                 bagData = try safe.content.octets()
             case "1.2.840.113549.1.7.6": // encryptedData
@@ -46,7 +43,7 @@ final class PKCS12Parser: NSObject {
             default:
                 continue
             }
-            try readBags(BER.parse(Array(bagData)), password: password, keys: &keys, certificates: &certificates)
+            try readBags(try ASN1Parser.parseRootNode(from: bagData), password: password, keys: &keys, certificates: &certificates)
         }
         
         for key in keys {
@@ -61,26 +58,26 @@ final class PKCS12Parser: NSObject {
     
     private static func contentInfo(_ node: ASN1Node) throws -> (type: ASN1ObjectIdentifier, content: ASN1Node) {
         let fields = try node.sequence(minimum: 2)
-        return (try ASN1ObjectIdentifier(berEncoded: fields[0]), try fields[1].explicitContent())
+        return (try DER.oid(fields[0]), try fields[1].explicitContent())
     }
     
     private static func readBags(_ node: ASN1Node, password: PKCS12Password, keys: inout [SecKey],
                                  certificates: inout [SecCertificate]) throws {
         for bag in try node.sequence() {
             let fields = try bag.sequence(minimum: 2)
-            let type = try ASN1ObjectIdentifier(berEncoded: fields[0])
+            let type = try DER.oid(fields[0])
             let value = try fields[1].explicitContent()
-            switch type {
+            switch type.rawValue {
             case "1.2.840.113549.1.12.10.1.1": // keyBag
                 if let key = try privateKey(value) { keys.append(key) }
             case "1.2.840.113549.1.12.10.1.2": // pkcs8ShroudedKeyBag
                 let info = try value.sequence(minimum: 2)
                 let encoded = try decrypt(info[1].octets(), algorithm: info[0], password: password)
-                guard let node = try? BER.parse(Array(encoded)) else { throw PKCS12Error.authenticationFailed }
+                guard let node = try? ASN1Parser.parseRootNode(from: encoded) else { throw PKCS12Error.authenticationFailed }
                 if let key = try privateKey(node) { keys.append(key) }
             case "1.2.840.113549.1.12.10.1.3": // certBag
                 let info = try value.sequence(minimum: 2)
-                if try ASN1ObjectIdentifier(berEncoded: info[0]) == "1.2.840.113549.1.9.22.1",
+                if try DER.oid(info[0]) == ASN1ObjectIdentifier("1.2.840.113549.1.9.22.1"),
                    let cert = SecCertificateCreateWithData(nil, try info[1].explicitContent().octets() as CFData) {
                     certificates.append(cert)
                 }
@@ -101,15 +98,15 @@ final class PKCS12Parser: NSObject {
         
         let (oid, parameters) = try fields[1].algorithmIdentifier()
         let key = try fields[2].octets()
-        switch oid {
+        switch oid.rawValue {
         case "1.2.840.113549.1.1.1":
             return try importKey(key, type: kSecAttrKeyTypeRSA)
         case "1.2.840.10045.2.1":
             guard let parameters else { throw PKCS12Error.unsupportedFormat }
-            let scalar = try BER.parse(Array(key)).sequence(minimum: 2)[1].octets()
-            let curve = try ASN1ObjectIdentifier(berEncoded: parameters)
+            let scalar = try ASN1Parser.parseRootNode(from: key).sequence(minimum: 2)[1].octets()
+            let curve = try DER.oid(parameters)
             let representation: Data
-            switch curve {
+            switch curve.rawValue {
             case "1.2.840.10045.3.1.7":
                 representation = try P256.Signing.PrivateKey(rawRepresentation: scalar).x963Representation
             case "1.3.132.0.34":
@@ -155,33 +152,45 @@ enum PKCS12Error: LocalizedError {
 }
 
 extension ASN1Identifier {
-    fileprivate static let pkcs12Content = ASN1Identifier(tagWithNumber: 0, tagClass: .contextSpecific)
+    fileprivate static let pkcs12Content = ASN1Identifier(tagClass: .contextSpecific, tagNumber: 0, isConstructed: true)
 }
 
 extension ASN1Node {
     func sequence(minimum: Int = 0) throws -> [ASN1Node] {
-        guard identifier == .sequence, case .constructed(let children) = content else {
+        guard identifier == .sequence, isConstructed else {
             throw PKCS12Error.invalidStructure
         }
-        let fields = Array(children)
+        let fields = try childNodes()
         guard fields.count >= minimum else { throw PKCS12Error.invalidStructure }
         return fields
     }
     
     func octets(tag: ASN1Identifier = .octetString) throws -> Data {
-        Data(try ASN1OctetString(berEncoded: self, withIdentifier: tag).bytes)
+        guard identifier.tagClass == tag.tagClass, identifier.tagNumber == tag.tagNumber else {
+            throw PKCS12Error.invalidStructure
+        }
+        if isConstructed {
+            let children = try childNodes()
+            var out = Data()
+            for child in children {
+                out.append(try child.octets(tag: .octetString))
+            }
+            return out
+        }
+        return Data(contentBytes)
     }
     
     func algorithmIdentifier() throws -> (ASN1ObjectIdentifier, ASN1Node?) {
         let fields = try sequence(minimum: 1)
         guard fields.count <= 2 else { throw PKCS12Error.invalidStructure }
-        return (try ASN1ObjectIdentifier(berEncoded: fields[0]), fields.count == 2 ? fields[1] : nil)
+        return (try DER.oid(fields[0]), fields.count == 2 ? fields[1] : nil)
     }
     
     fileprivate func explicitContent() throws -> ASN1Node {
-        guard identifier == .pkcs12Content, case .constructed(let children) = content else {
+        guard identifier.tagClass == .contextSpecific, identifier.tagNumber == 0, isConstructed else {
             throw PKCS12Error.invalidStructure
         }
+        let children = try childNodes()
         var iterator = children.makeIterator()
         guard let content = iterator.next(), iterator.next() == nil else { throw PKCS12Error.invalidStructure }
         return content
