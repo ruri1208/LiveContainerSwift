@@ -116,7 +116,7 @@ final class ContainerStore: ObservableObject {
         
         return clearedCount
     }
-
+    
     // MARK: Directory Setup
     
     func ensureBaseDirectories() {
@@ -679,7 +679,7 @@ final class ContainerStore: ObservableObject {
 
 func deleteApp(
     _ app: InstalledApp
-) throws {
+) async throws {
     
     let appDirectory = app.bundleURL
     let dataDirectory = app.dataURL

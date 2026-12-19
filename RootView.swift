@@ -8,6 +8,7 @@
 import SwiftUI
 
 enum ContainerRootTab: String, CaseIterable, Identifiable {
+    case ide
     case container
     case sources
     case tweaks
@@ -18,6 +19,8 @@ enum ContainerRootTab: String, CaseIterable, Identifiable {
     
     var title: String {
         switch self {
+        case .ide:
+            return "IDE"
         case .container:
             return "Apps"
         case .sources:
@@ -33,6 +36,8 @@ enum ContainerRootTab: String, CaseIterable, Identifiable {
     
     var systemImage: String {
         switch self {
+        case .ide:
+            return "terminal"
         case .container:
             return "square.stack.3d.up.fill"
         case .sources:
@@ -59,6 +64,8 @@ struct RootView: View {
             VStack{
                 Group {
                     switch selectedTab {
+                    case .ide:
+                        IDEView()
                     case .container:
                         ContentView()
                         

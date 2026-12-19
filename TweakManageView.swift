@@ -208,7 +208,7 @@ final class TweakStore: ObservableObject {
         
         return record
     }
-
+    
     
     // MARK: - Update
     
@@ -377,7 +377,7 @@ private enum TweakSortOption: String, CaseIterable, Identifiable {
 struct TweakManagerView: View {
     
     @StateObject private var store = TweakStore.shared
-    
+    @State private var workingMessage: String?
     @State private var isSelecting = false
     @State private var selectedIDs: Set<UUID> = []
     @State private var showDeleteConfirmation = false
@@ -421,69 +421,123 @@ struct TweakManagerView: View {
     }
     
     var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 26) {
-                tweakSection
+        mainContent
+            .overlay {
+                workingOverlay
             }
-            .frame(maxWidth: 600)
-            .frame(maxWidth: .infinity)
-            .padding(.horizontal, 18)
-            .padding(.top, 18)
-            .padding(.bottom, 36)
+            .navigationTitle("Tweaks")
+            .navigationBarTitleDisplayMode(.large)
+            .toolbar {
+                toolbarContent
+            }
+            .toolbarBackground(.visible, for: .navigationBar)
+            .tint(accentColor)
+            .fileImporter(
+                isPresented: $showImporter,
+                allowedContentTypes: [
+                    UTType(filenameExtension: "dylib") ?? .data
+                ],
+                allowsMultipleSelection: true
+            ) { result in
+                switch result {
+                case .success(let urls):
+                    importFiles(urls)
+                    
+                case .failure(let error):
+                    presentError(error)
+                }
+            }
+            .confirmationDialog(
+                "Delete \(selectedIDs.count) Tweaks",
+                isPresented: $showDeleteConfirmation,
+                titleVisibility: .visible
+            ) {
+                deleteConfirmationActions
+            } message: {
+                Text("The selected Tweak files and their metadata will be deleted.")
+            }
+            .alert("Search Tweaks", isPresented: $showSearchAlert) {
+                searchAlertActions
+            } message: {
+                Text("Enter a keyword to filter your Tweaks.")
+            }
+            .alert("Error", isPresented: $showError) {
+                Button("OK", role: .cancel) {}
+            } message: {
+                Text(errorMessage)
+            }
+    }
+    private var mainContent: some View {
+        ScrollView {
+            mainContentStack
         }
         .background(Color(uiColor: .systemGroupedBackground))
-        .navigationTitle("Tweaks")
-        .navigationBarTitleDisplayMode(.large)
-        .toolbar { toolbarContent }
-        .toolbarBackground(.visible, for: .navigationBar)
-        .tint(accentColor)
-        .fileImporter(
-            isPresented: $showImporter,
-            allowedContentTypes: [
-                UTType(filenameExtension: "dylib") ?? .data
-            ],
-            allowsMultipleSelection: true
-        ) { result in
-            importFiles(result)
-        }
-        .confirmationDialog(
-            "Delete \(selectedIDs.count) Tweaks",
-            isPresented: $showDeleteConfirmation,
-            titleVisibility: .visible
-        ) {
-            Button("Delete Selected", role: .destructive) {
-                deleteSelected()
-            }
-            
-            Button("Cancel", role: .cancel) {}
-        } message: {
-            Text("The selected Tweak files and their metadata will be deleted.")
-        }
-        .alert("Search Tweaks", isPresented: $showSearchAlert) {
-            TextField("Name, file name or author", text: $searchDraft)
-                .textInputAutocapitalization(.never)
-                .autocorrectionDisabled()
-            
-            Button("Search") {
-                searchText = searchDraft.trimmingCharacters(in: .whitespacesAndNewlines)
-            }
-            
-            Button("Clear", role: .destructive) {
-                searchDraft = ""
-                searchText = ""
-            }
-            
-            Button("Cancel", role: .cancel) {}
-        } message: {
-            Text("Enter a keyword to filter your Tweaks.")
-        }
-        .alert("Error", isPresented: $showError) {
-            Button("OK", role: .cancel) {}
-        } message: {
-            Text(errorMessage)
-        }
     }
     
+    private var mainContentStack: some View {
+        VStack(alignment: .leading, spacing: 26) {
+            tweakSection
+        }
+        .frame(maxWidth: 600)
+        .frame(maxWidth: .infinity)
+        .padding(.horizontal, 18)
+        .padding(.top, 18)
+        .padding(.bottom, 36)
+    }
+    @ViewBuilder
+    private var deleteConfirmationActions: some View {
+        Button("Delete Selected", role: .destructive) {
+            deleteSelected()
+        }
+        
+        Button("Cancel", role: .cancel) {}
+    }
+    
+    @ViewBuilder
+    private var searchAlertActions: some View {
+        TextField("Name, file name or author", text: $searchDraft)
+            .textInputAutocapitalization(.never)
+            .autocorrectionDisabled()
+        
+        Button("Search") {
+            searchText = searchDraft.trimmingCharacters(
+                in: .whitespacesAndNewlines
+            )
+        }
+        
+        Button("Clear", role: .destructive) {
+            searchDraft = ""
+            searchText = ""
+        }
+        
+        Button("Cancel", role: .cancel) {}
+    }
+    @ViewBuilder
+    private var workingOverlay: some View {
+        if let message = workingMessage {
+            ZStack {
+                Color.black.opacity(0.25)
+                    .ignoresSafeArea()
+                
+                VStack(spacing: 12) {
+                    ProgressView()
+                        .controlSize(.large)
+                    
+                    Text(message)
+                        .font(.headline)
+                        .foregroundStyle(.primary)
+                }
+                .padding(.horizontal, 28)
+                .padding(.vertical, 24)
+                .background(.regularMaterial)
+                .clipShape(RoundedRectangle(cornerRadius: 16))
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .contentShape(Rectangle())
+            .ignoresSafeArea()
+            .zIndex(100)
+        }
+    }
     // MARK: - Toolbar
     
     @ToolbarContentBuilder
@@ -642,7 +696,7 @@ struct TweakManagerView: View {
             }
             .buttonStyle(.plain)
         } else {
-                rowContent(tweak)
+            rowContent(tweak)
         }
     }
     
@@ -693,37 +747,33 @@ struct TweakManagerView: View {
             Spacer(minLength: 6)
             
             
-                VStack(alignment: .trailing, spacing: 5) {
-                    if !isSelecting {
-                        Menu {
-                            NavigationLink(destination: TweakSettingsView(tweakID: tweak.id)) {
-                                Label("Tweak Settings", systemImage: "gear")
-                            }
-                            
-                            Button(role: .destructive) {
-                                do {
-                                    try store.removeTweak(id: tweak.id)
-                                } catch {
-                                    presentError(error)
-                                }
-                            } label: {
-                                Label("Delete Tweak", systemImage: "trash")
-                            }
-                        } label: {
-                            Image(systemName: "ellipsis.circle")
-                                .font(.system(size: 17, weight: .semibold))
-                                .foregroundStyle(.secondary)
-                                .frame(width: 32, height: 32)
-                                .contentShape(Rectangle())
+            VStack(alignment: .trailing, spacing: 5) {
+                if !isSelecting {
+                    Menu {
+                        NavigationLink(destination: TweakSettingsView(tweakID: tweak.id)) {
+                            Label("Tweak Settings", systemImage: "gear")
                         }
-                        .buttonStyle(.plain)
+                        
+                        Button(role: .destructive) {
+                            deleteTweak(tweak)
+                        } label: {
+                            Label("Delete Tweak", systemImage: "trash")
+                        }
+                    } label: {
+                        Image(systemName: "ellipsis.circle")
+                            .font(.system(size: 17, weight: .semibold))
+                            .foregroundStyle(.secondary)
+                            .frame(width: 32, height: 32)
+                            .contentShape(Rectangle())
                     }
-    
-                    
-                    Text(tweak.isEnabled ? "Enabled" : "Disabled")
-                        .font(.caption2)
-                        .foregroundStyle(tweak.isEnabled ? .green : .secondary)
+                    .buttonStyle(.plain)
                 }
+                
+                
+                Text(tweak.isEnabled ? "Enabled" : "Disabled")
+                    .font(.caption2)
+                    .foregroundStyle(tweak.isEnabled ? .green : .secondary)
+            }
             
         }
         .contentShape(Rectangle())
@@ -753,6 +803,37 @@ struct TweakManagerView: View {
         .background(cardBackground())
     }
     
+    // MARK: - Working Overlay
+    @MainActor
+    private func performWorkingOperation(
+        message: String,
+        operation: () throws -> Void
+    ) async {
+        guard workingMessage == nil else { return }
+        
+        workingMessage = message
+        
+        await Task.yield()
+        
+        let startTime = Date()
+        
+        do {
+            try operation()
+        } catch {
+            presentError(error)
+        }
+        
+        let elapsed = Date().timeIntervalSince(startTime)
+        let remaining = max(0, 0.2 - elapsed)
+        
+        if remaining > 0 {
+            try? await Task.sleep(
+                nanoseconds: UInt64(remaining * 1_000_000_000)
+            )
+        }
+        
+        workingMessage = nil
+    }
     // MARK: - Actions
     
     private func toggleSelection(_ tweak: TweakRecord) {
@@ -762,37 +843,64 @@ struct TweakManagerView: View {
             selectedIDs.insert(tweak.id)
         }
     }
-    
+    private func deleteTweak(_ tweak: TweakRecord) {
+        Task { @MainActor in
+            await performWorkingOperation(
+                message: "Deleting Tweak..."
+            ) {
+                try store.removeTweak(id: tweak.id)
+            }
+        }
+    }
     private func deleteSelected() {
-        do {
-            try store.removeTweaks(ids: selectedIDs)
-            selectedIDs.removeAll()
-            isSelecting = false
-        } catch {
-            presentError(error)
+        let ids = selectedIDs
+        
+        guard !ids.isEmpty else { return }
+        
+        Task {
+            await performWorkingOperation(message: "Deleting Tweaks...") {
+                try store.removeTweaks(ids: ids)
+                
+                selectedIDs.removeAll()
+                isSelecting = false
+            }
         }
     }
     
-    private func importFiles(_ result: Result<[URL], Error>) {
-        switch result {
-        case .success(let urls):
-            var failures: [String] = []
-            
-            for url in urls {
-                do {
-                    try store.importDylib(from: url)
-                } catch {
-                    failures.append("\(url.lastPathComponent): \(error.localizedDescription)")
+    private func importFiles(_ urls: [URL]) {
+        guard !urls.isEmpty else {
+            return
+        }
+        
+        Task { @MainActor in
+            await performWorkingOperation(
+                message: "Importing Tweak..."
+            ) {
+                var failures: [String] = []
+                
+                for url in urls {
+                    do {
+                        try store.importDylib(from: url)
+                    } catch {
+                        failures.append(
+                            "\(url.lastPathComponent): \(error.localizedDescription)"
+                        )
+                    }
+                }
+                
+                if !failures.isEmpty {
+                    presentError(
+                        NSError(
+                            domain: "TweakImport",
+                            code: 1,
+                            userInfo: [
+                                NSLocalizedDescriptionKey:
+                                    failures.joined(separator: "\n")
+                            ]
+                        )
+                    )
                 }
             }
-            
-            if !failures.isEmpty {
-                errorMessage = failures.joined(separator: "\n")
-                showError = true
-            }
-            
-        case .failure(let error):
-            presentError(error)
         }
     }
     

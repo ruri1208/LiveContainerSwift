@@ -335,7 +335,9 @@ private enum TweakFailureAlertPresenter {
         let win = UIWindow(windowScene: scene)
         win.frame = scene.coordinateSpace.bounds
         win.backgroundColor = .clear
-        win.windowLevel = .alert + 100
+        win.windowLevel = UIWindow.Level(
+            rawValue: UIWindow.Level.alert.rawValue + CGFloat(100)
+        )
         let rootVC = UIViewController()
         rootVC.view.backgroundColor = .clear
         win.rootViewController = rootVC
