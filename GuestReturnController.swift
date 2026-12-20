@@ -185,7 +185,9 @@ enum GuestReturnController {
             let created = PassthroughReturnWindow(windowScene: scene)
             created.frame = bounds
             created.backgroundColor = .clear
-            created.windowLevel = .statusBar + 100
+            created.windowLevel = UIWindow.Level(
+                rawValue: UIWindow.Level.statusBar.rawValue + CGFloat(100)
+            )
             created.isUserInteractionEnabled = true
             
             let vc = UIViewController()

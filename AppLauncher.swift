@@ -218,7 +218,7 @@ final class AppLauncher: ObservableObject {
         
         return true
     }
-
+    
     /// Phase 1 (Called from Host UI): Patches and signs the guest binary if needed,
     /// persists target paths, and exits the Host process so the next launch intercepts before UIApplicationMain.
     func scheduleGuestLaunchAndRelaunch(
@@ -299,7 +299,7 @@ final class AppLauncher: ObservableObject {
     
     /// Phase 2 (Called at the very top of ContainerEntryPoint.main() BEFORE IPAContainerApp.main()):
     /// Sets up sandbox environment, swizzles Bundle.main, dlopens dependencies & executable, and invokes entry point once.
-     nonisolated static func launchPendingGuestAtProcessEntry() -> Bool {
+    nonisolated static func launchPendingGuestAtProcessEntry() -> Bool {
         let defaults = UserDefaults.standard
         guard let bundlePath = defaults.string(forKey: pendingBundlePathKey),
               !bundlePath.isEmpty,
@@ -568,7 +568,7 @@ final class AppLauncher: ObservableObject {
                     throw AppLauncherError.signingRequired
                 }
                 onProgress?("Patching Guest executable...")
-              //  try MachOEngine.patchExecutableForGuest(at: executableURL)
+                //  try MachOEngine.patchExecutableForGuest(at: executableURL)
                 try MachOEngine.patchExecutableForGuest(at: bundleURL)
                 onProgress?("Signing patched Guest application...")
                 try await signingHandler(bundleURL)

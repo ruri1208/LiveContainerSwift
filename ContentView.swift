@@ -36,7 +36,7 @@ struct ContentView: View {
     @State private var isSelecting = false
     @State private var selectedAppIDs: Set<InstalledApp.ID> = []
     @State private var showBatchDeleteConfirmation = false
-    
+    @State private var workingMessage = "Please wait..."
     @State private var showSearchAlert = false
     @State private var searchDraft = ""
     @State private var searchText = ""
@@ -89,7 +89,7 @@ struct ContentView: View {
                 .toolbarBackground(.visible, for: .navigationBar)
                 .modifier(
                     ContainerPresentationModifier(
-                        isImportingIPA: $isImportingIPA,
+                        workingMessage: workingMessage, isImportingIPA: $isImportingIPA,
                         showDeleteConfirmation: $showDeleteConfirmation,
                         showBatchDeleteConfirmation: $showBatchDeleteConfirmation,
                         showResetConfirmation: $showResetConfirmation,
@@ -502,9 +502,10 @@ struct ContentView: View {
         guard let url = pendingIPAURL else { return }
         
         showInstallConfirmation = false
+        workingMessage = "Installing Guest App..."
         isWorking = true
         
-        Task {
+        Task {@MainActor in
             defer {
                 if pendingIPASecurityAccess {
                     url.stopAccessingSecurityScopedResource()
@@ -514,8 +515,9 @@ struct ContentView: View {
                 pendingIPAURL = nil
                 pendingIPAOriginalBundleIdentifier = ""
                 isWorking = false
+                workingMessage = "Please wait..."
             }
-            
+            try? await Task.sleep(nanoseconds: 200_000_000)
             do {
                 _ = try await store.installIPA(
                     from: url,
@@ -567,7 +569,7 @@ struct ContentView: View {
     func handleIPAImport(_ result: Result<[URL], Error>) {
         switch result {
         case .success(let urls):
-            guard let url = urls.first else {
+            guard let url = urls.first, !isWorking else {
                 return
             }
             
@@ -591,27 +593,51 @@ struct ContentView: View {
                 return
             }
             
-            do {
-                let bundleIdentifier = try readIPABundleIdentifier(from: url)
+            workingMessage = "Unarchiving Guest App..."
+            isWorking = true
+            
+            Task { @MainActor in
+                var didPrepareIPA = false
                 
-                pendingIPAURL = url
-                pendingIPAOriginalBundleIdentifier = bundleIdentifier
-                pendingIPASecurityAccess = didAccess
-                showInstallConfirmation = true
-                
-            } catch {
-                if didAccess {
-                    url.stopAccessingSecurityScopedResource()
+                defer {
+                    if !didPrepareIPA && didAccess {
+                        url.stopAccessingSecurityScopedResource()
+                    }
+                    
+                    isWorking = false
+                    workingMessage = "Please wait..."
                 }
                 
-                presentError(error)
+                do {
+                    // Give SwiftUI time to display the loading overlay.
+                    try? await Task.sleep(nanoseconds: 200_000_000)
+                    
+                    // Extract the IPA and read its Bundle Identifier off the main thread.
+                    let bundleIdentifier = try await Task.detached(
+                        priority: .userInitiated
+                    ) {
+                        try Self.readIPABundleIdentifier(from: url)
+                    }.value
+                    
+                    pendingIPAURL = url
+                    pendingIPAOriginalBundleIdentifier = bundleIdentifier
+                    pendingIPASecurityAccess = didAccess
+                    
+                    didPrepareIPA = true
+                    showInstallConfirmation = true
+                    
+                } catch {
+                    presentError(error)
+                }
             }
             
         case .failure(let error):
             presentError(error)
         }
     }
-    private func readIPABundleIdentifier(from ipaURL: URL) throws -> String {
+    nonisolated private static func readIPABundleIdentifier(
+        from ipaURL: URL
+    ) throws -> String {
         let fileManager = FileManager.default
         
         let temporaryDirectory = fileManager.temporaryDirectory
@@ -667,11 +693,11 @@ struct ContentView: View {
         }
         
         showInstallConfirmation = false
+        workingMessage = "Installing Guest App..."
         isWorking = true
         
-        Task {
+        Task {@MainActor in
             defer {
-                
                 if pendingIPASecurityAccess {
                     url.stopAccessingSecurityScopedResource()
                 }
@@ -680,17 +706,15 @@ struct ContentView: View {
                 pendingIPAURL = nil
                 pendingIPAOriginalBundleIdentifier = ""
                 isWorking = false
+                workingMessage = "Please wait..."
             }
-            
+            try? await Task.sleep(nanoseconds: 200_000_000)
             do {
-                
                 _ = try await store.installIPA(
                     from: url,
                     asSeparateInstance: asSeparateInstance
                 )
-                
             } catch {
-                
                 presentError(error)
             }
         }
@@ -729,31 +753,53 @@ struct ContentView: View {
     // MARK: - Delete App
     
     func deleteSelectedApp() {
-        guard let app = selectedApp else {
-            return
-        }
+        guard let app = selectedApp else { return }
         
-        do {
-            try store.deleteApp(app)
-            selectedAppIDs.remove(app.id)
-            selectedApp = nil
-        } catch {
-            presentError(error)
+        Task { @MainActor in
+            workingMessage = "Deleting Guest App..."
+            isWorking = true
+            
+            defer {
+                isWorking = false
+                workingMessage = "Please wait..."
+            }
+            try? await Task.sleep(nanoseconds: 200_000_000)
+            do {
+                try await store.deleteApp(app)
+                selectedAppIDs.remove(app.id)
+                selectedApp = nil
+            } catch {
+                presentError(error)
+            }
         }
     }
     
     func deleteBatchSelectedApps() {
-        let targets = store.installedApps.filter { selectedAppIDs.contains($0.id) }
+        let targets = store.installedApps.filter {
+            selectedAppIDs.contains($0.id)
+        }
+        
         guard !targets.isEmpty else { return }
         
-        do {
-            for app in targets {
-                try store.deleteApp(app)
+        Task { @MainActor in
+            workingMessage = "Deleting Guest Apps..."
+            isWorking = true
+            
+            defer {
+                isWorking = false
+                workingMessage = "Please wait..."
             }
-            selectedAppIDs.removeAll()
-            isSelecting = false
-        } catch {
-            presentError(error)
+            try? await Task.sleep(nanoseconds: 200_000_000)
+            do {
+                for app in targets {
+                    try await store.deleteApp(app)
+                }
+                
+                selectedAppIDs.removeAll()
+                isSelecting = false
+            } catch {
+                presentError(error)
+            }
         }
     }
     
@@ -783,7 +829,7 @@ struct ContentView: View {
 // MARK: - Presentation & Overlay Modifier
 
 private struct ContainerPresentationModifier: ViewModifier {
-    
+    let workingMessage: String
     @Binding var isImportingIPA: Bool
     @Binding var showDeleteConfirmation: Bool
     @Binding var showBatchDeleteConfirmation: Bool
@@ -937,7 +983,7 @@ private struct ContainerPresentationModifier: ViewModifier {
                 ProgressView()
                     .controlSize(.large)
                 
-                Text("Please wait...")
+                Text(workingMessage)
                     .font(.subheadline.weight(.medium))
             }
             .padding(.horizontal, 30)

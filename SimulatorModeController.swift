@@ -108,20 +108,12 @@ final class SimulatorModeController {
         let maxWidth = max(1, availableSize.width)
         let maxHeight = max(1, availableSize.height)
         
-        var targetHeight = maxHeight
+        let targetHeight = maxHeight
         var targetWidth = targetHeight * (9.0 / 16.0)
         
         // If calculated width is wider than screen width, clamp width to screen width.
         if targetWidth > maxWidth {
             targetWidth = maxWidth
-        }
-        
-        let proportionalHeight = targetWidth * (16.0 / 9.0)
-        if proportionalHeight <= maxHeight {
-            targetHeight = proportionalHeight
-        } else {
-            targetHeight = maxHeight
-            targetWidth = min(maxWidth, targetHeight * (9.0 / 16.0))
         }
         
         return CGSize(
