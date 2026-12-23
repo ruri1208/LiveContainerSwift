@@ -52,7 +52,7 @@ struct ContentView: View {
     
     @State private var shareItem: IPAShareItem?
     
-    var onSelectTab: ((ContainerRootTab) -> Void)? = nil
+    var onSelectTab: ((ContainerTab) -> Void)? = nil
     
     private let accentColor = Color.accentColor
     
@@ -80,7 +80,7 @@ struct ContentView: View {
     }
     
     var body: some View {
-        NavigationStack {
+        
             mainScrollView
                 .background(Color(uiColor: .systemGroupedBackground))
                 .navigationTitle("Apps")
@@ -108,7 +108,7 @@ struct ContentView: View {
                         onSearchConfirmed: applySearchQuery
                     )
                 )
-        }
+        
         .fullScreenCover(isPresented: $showInstallConfirmation) {
             InstallConfirmationView(
                 onReplace: {

@@ -1,15 +1,129 @@
+
 //
 // RootView.swift
 // App
 //
-// Root container tab switcher with a floating Liquid Glass bottom toolbar.
+// Main navigation with a custom iOS-style bottom toolbar.
 //
 
 import SwiftUI
 
-enum ContainerRootTab: String, CaseIterable, Identifiable {
+enum MainRootTab: String, CaseIterable, Identifiable {
     case ide
     case container
+    case store
+    
+    var id: String { rawValue }
+    
+    var title: String {
+        switch self {
+        case .ide:
+            return "IDE"
+        case .container:
+            return "Container"
+        case .store:
+            return "Store"
+        }
+    }
+    
+    var systemImage: String {
+        switch self {
+        case .ide:
+            return "terminal"
+        case .container:
+            return "square.stack.3d.up.fill"
+        case .store:
+            return "storefront"
+        }
+    }
+}
+
+struct RootView: View {
+    
+    @State private var selectedTab: MainRootTab = .container
+    
+    private let accentColor = Color.accentColor
+    
+    var body: some View {
+        VStack(spacing: 0) {
+            
+            Group {
+                switch selectedTab {
+                case .ide:
+                    IDEView()
+                    
+                case .container:
+                    ContainerHubView()
+                    
+                case .store:
+                    StoreView()
+                }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            
+            // Reserve space for the custom bottom toolbar.
+            Color.clear
+                .frame(height: 76)
+                .allowsHitTesting(false)
+        }
+        .overlay(alignment: .bottom) {
+            mainToolbar
+        }
+        .ignoresSafeArea(.keyboard, edges: .bottom)
+        .tint(accentColor)
+    }
+    
+    // MARK: - Main Toolbar
+    
+    private var mainToolbar: some View {
+        HStack(spacing: 0) {
+            ForEach(MainRootTab.allCases) { tab in
+                let isSelected = selectedTab == tab
+                
+                Button {
+                    withAnimation(.easeInOut(duration: 0.2)) {
+                        selectedTab = tab
+                    }
+                } label: {
+                    VStack(spacing: 4) {
+                        Image(systemName: tab.systemImage)
+                            .font(.system(size: 21, weight: isSelected ? .semibold : .regular))
+                            .symbolVariant(isSelected ? .fill : .none)
+                        
+                        Text(tab.title)
+                            .font(.system(size: 10, weight: isSelected ? .semibold : .medium))
+                            .lineLimit(1)
+                    }
+                    .foregroundStyle(
+                        isSelected ? accentColor : Color.secondary
+                    )
+                    .frame(maxWidth: .infinity)
+                    .frame(height: 54)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(tab.title)
+                .accessibilityAddTraits(isSelected ? .isSelected : [])
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.top, 8)
+        .padding(.bottom, 6)
+        .background {
+            Rectangle()
+                .fill(.regularMaterial)
+                .overlay(alignment: .top) {
+                    Rectangle()
+                        .fill(Color.primary.opacity(0.08))
+                        .frame(height: 0.5)
+                }
+                .ignoresSafeArea(edges: .bottom)
+        }
+    }
+}
+
+enum ContainerTab: String, CaseIterable, Identifiable {
+    case apps
     case sources
     case tweaks
     case storage
@@ -19,9 +133,7 @@ enum ContainerRootTab: String, CaseIterable, Identifiable {
     
     var title: String {
         switch self {
-        case .ide:
-            return "IDE"
-        case .container:
+        case .apps:
             return "Apps"
         case .sources:
             return "Sources"
@@ -36,9 +148,7 @@ enum ContainerRootTab: String, CaseIterable, Identifiable {
     
     var systemImage: String {
         switch self {
-        case .ide:
-            return "terminal"
-        case .container:
+        case .apps:
             return "square.stack.3d.up.fill"
         case .sources:
             return "globe"
@@ -52,120 +162,111 @@ enum ContainerRootTab: String, CaseIterable, Identifiable {
     }
 }
 
-struct RootView: View {
+struct ContainerHubView: View {
     
-    @State private var selectedTab: ContainerRootTab = .container
-    @Namespace private var tabAnimation
+    @State private var selectedTab: ContainerTab = .apps
     
     private let accentColor = Color.accentColor
     
     var body: some View {
-        ZStack(alignment: .bottom) {
-            VStack{
-                Group {
-                    switch selectedTab {
-                    case .ide:
-                        IDEView()
-                    case .container:
+        VStack(spacing: 0) {
+            
+            Group {
+                switch selectedTab {
+                case .apps:
+                    NavigationStack{
                         ContentView()
-                        
-                    case .sources:
-                        NavigationStack {
-                            IPARepoSourceView()
-                        }
-                    case .tweaks:
-                        NavigationStack {
-                            TweakManagerView()
-                        }
-                    case .storage:
-                        NavigationStack {
-                            StorageManageView()
-                        }
-                        
-                    case .settings:
-                        NavigationStack {
-                            SettingsView()
-                        }
+                    }
+                case .sources:
+                    NavigationStack {
+                        IPARepoSourceView()
+                    }
+                    
+                case .tweaks:
+                    NavigationStack {
+                        TweakManagerView()
+                    }
+                    
+                case .storage:
+                    NavigationStack {
+                        StorageManageView()
+                    }
+                    
+                case .settings:
+                    NavigationStack {
+                        SettingsView()
                     }
                 }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                // Transparent bottom spacer so floating toolbar never overlaps scrollable content.
-                ZStack{
-                    
-                    Color.clear
-                        .frame(height: 84)
-                        .allowsHitTesting(false)
-                    
-                    
-                    liquidGlassBottomToolbar
-                        .padding(.horizontal, 16)
-                        .padding(.bottom, 10)
-                }
             }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            
+            // Reserve space for the custom bottom toolbar.
+            Color.clear
+                .frame(height: 76)
+                .allowsHitTesting(false)
+        }
+        .overlay(alignment: .bottom) {
+            containerToolbar
         }
         .ignoresSafeArea(.keyboard, edges: .bottom)
         .tint(accentColor)
     }
     
-    // MARK: - Liquid Glass Floating Bottom Toolbar
+    // MARK: - Container Toolbar
     
-    private var liquidGlassBottomToolbar: some View {
-        HStack(spacing: 4) {
-            ForEach(ContainerRootTab.allCases) { tab in
+    private var containerToolbar: some View {
+        HStack(spacing: 0) {
+            ForEach(ContainerTab.allCases) { tab in
                 let isSelected = selectedTab == tab
                 
                 Button {
-                    withAnimation(.spring(response: 0.32, dampingFraction: 0.82)) {
+                    withAnimation(.easeInOut(duration: 0.2)) {
                         selectedTab = tab
                     }
                 } label: {
-                    HStack(spacing: 5) {
+                    VStack(spacing: 4) {
                         Image(systemName: tab.systemImage)
-                            .font(.system(size: 15, weight: .semibold))
+                            .font(
+                                .system(
+                                    size: 20,
+                                    weight: isSelected ? .semibold : .regular
+                                )
+                            )
                         
-                        if isSelected {
-                            Text(tab.title)
-                                .font(.caption2.weight(.semibold))
-                                .lineLimit(1)
-                        }
+                        Text(tab.title)
+                            .font(
+                                .system(
+                                    size: 10,
+                                    weight: isSelected ? .semibold : .medium
+                                )
+                            )
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.8)
                     }
-                    .foregroundStyle(isSelected ? accentColor : .secondary)
-                    .padding(.horizontal, isSelected ? 12 : 10)
-                    .padding(.vertical, 10)
-                    .background {
-                        if isSelected {
-                            Capsule(style: .continuous)
-                                .fill(accentColor.opacity(0.14))
-                                .matchedGeometryEffect(id: "ActiveTabPill", in: tabAnimation)
-                        }
-                    }
-                    .contentShape(Capsule())
+                    .foregroundStyle(
+                        isSelected ? accentColor : Color.secondary
+                    )
+                    .frame(maxWidth: .infinity)
+                    .frame(height: 54)
+                    .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel(tab.title)
+                .accessibilityAddTraits(isSelected ? .isSelected : [])
             }
         }
-        .padding(.horizontal, 8)
-        .padding(.vertical, 8)
-        .modifier(LiquidGlassCapsuleModifier())
-        .shadow(color: Color.black.opacity(0.12), radius: 16, x: 0, y: 6)
-    }
-}
-
-// MARK: - iOS 26 Liquid Glass with Material Fallback
-
-private struct LiquidGlassCapsuleModifier: ViewModifier {
-    func body(content: Content) -> some View {
-        if #available(iOS 26.0, *) {
-            content
-                .glassEffect(.regular.interactive(), in: .capsule)
-        } else {
-            content
-                .background(.ultraThinMaterial, in: Capsule(style: .continuous))
-                .overlay {
-                    Capsule(style: .continuous)
-                        .strokeBorder(Color.white.opacity(0.22), lineWidth: 0.8)
+        .padding(.horizontal, 4)
+        .padding(.top, 8)
+        .padding(.bottom, 6)
+        .background {
+            Rectangle()
+                .fill(.regularMaterial)
+                .overlay(alignment: .top) {
+                    Rectangle()
+                        .fill(Color.primary.opacity(0.08))
+                        .frame(height: 0.5)
                 }
+                .ignoresSafeArea(edges: .bottom)
         }
     }
 }

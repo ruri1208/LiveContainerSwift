@@ -1308,21 +1308,16 @@ public final class IDECore: ObservableObject {
             return priority(lhs) < priority(rhs)
         }
     }
-    
+
     @discardableResult
-    public 
-    
-    func importToolchainDirectory(
+    public func importToolchainDirectory(
         from sourceURL: URL
-    ) -> Bool {
+    ) async -> Bool {
         
-        let accessing = sourceURL.startAccessingSecurityScopedResource()
+        let previousManifest = manifest
         
-        defer {
-            if accessing {
-                sourceURL.stopAccessingSecurityScopedResource()
-            }
-        }
+        let workspaceRoot = workspaceRoot
+        let toolchainRoot = toolchainRoot
         
         let stagedURL = workspaceRoot.appendingPathComponent(
             ".toolchain-staged-\(UUID().uuidString)",
@@ -1334,272 +1329,388 @@ public final class IDECore: ObservableObject {
             isDirectory: true
         )
         
-        var oldMoved = false
-        var newInstalled = false
-        
-        let previousManifest = manifest
+        let outcome: IDEImportToolchainOutcome
         
         do {
             
-            // MARK: - Validate Source
-            
-            guard isDirectory(sourceURL) else {
-                throw toolchainError(
-                    "The selected location is not a directory.",
-                    code: 240
-                )
-            }
-            
-            let standardizedSourceURL =
-            sourceURL.standardizedFileURL
-            
-            let sourceRootPath =
-            standardizedSourceURL.path
-            
-            // MARK: - Recursively Find dylibs
-            
-            let sourceDylibs =
-            try validateToolchainDirectory(standardizedSourceURL)
-            
-            guard !sourceDylibs.isEmpty else {
-                throw toolchainError(
-                    "No Toolchain dylibs were found.",
-                    code: 241
-                )
-            }
-            
-            // MARK: - Create Staging Directory
-            
-            try fm.createDirectory(
-                at: stagedURL,
-                withIntermediateDirectories: true
-            )
-            
-            var copiedPaths = Set<String>()
-            
-            for sourceFile in sourceDylibs {
+            outcome = try await IDEImportWorker.run {
                 
-                let standardizedFile =
-                sourceFile.standardizedFileURL
+                let fm = FileManager.default
                 
-                let sourcePath =
-                standardizedFile.path
+                let accessing = sourceURL.startAccessingSecurityScopedResource()
                 
-                guard sourcePath.hasPrefix(sourceRootPath + "/") else {
-                    throw toolchainError(
-                        "A dylib is outside the selected directory.",
-                        code: 242
+                defer {
+                    if accessing {
+                        sourceURL.stopAccessingSecurityScopedResource()
+                    }
+                }
+                
+                var oldMoved = false
+                var newInstalled = false
+                
+                do {
+                    
+                    // MARK: - Validate Source
+                    
+                    guard IDEImportWorker.isDirectory(sourceURL) else {
+                        throw IDEImportWorker.toolchainError(
+                            "The selected location is not a directory.",
+                            code: 240
+                        )
+                    }
+                    
+                    let standardizedSourceURL =
+                    sourceURL.standardizedFileURL
+                    
+                    let sourceRootPath =
+                    standardizedSourceURL.path
+                    
+                    // MARK: - Recursively Find dylibs
+                    
+                    func scanToolchainDirectory(
+                        _ directory: URL
+                    ) throws -> [URL] {
+                        
+                        guard IDEImportWorker.isDirectory(directory) else {
+                            throw IDEImportWorker.toolchainError(
+                                "The selected location is not a directory.",
+                                code: 200
+                            )
+                        }
+                        
+                        guard let enumerator = fm.enumerator(
+                            at: directory,
+                            includingPropertiesForKeys: [
+                                .isDirectoryKey,
+                                .isRegularFileKey,
+                                .isSymbolicLinkKey
+                            ],
+                            options: []
+                        ) else {
+                            throw IDEImportWorker.toolchainError(
+                                "Unable to recursively scan the selected directory.",
+                                code: 201
+                            )
+                        }
+                        
+                        let requiredFiles: Set<String> = [
+                            "libToolchainKit.dylib",
+                            "libclang_rt.ios_dynamic.dylib"
+                        ]
+                        
+                        var dylibs: [URL] = []
+                        var foundRequiredFiles = Set<String>()
+                        
+                        while let item = enumerator.nextObject() as? URL {
+                            
+                            if IDEImportWorker.isSymbolicLink(item) {
+                                enumerator.skipDescendants()
+                                continue
+                            }
+                            
+                            if IDEImportWorker.isDirectory(item) {
+                                continue
+                            }
+                            
+                            guard item.pathExtension.lowercased() == "dylib" else {
+                                continue
+                            }
+                            
+                            let values = try item.resourceValues(
+                                forKeys: [.isRegularFileKey]
+                            )
+                            
+                            guard values.isRegularFile == true else {
+                                continue
+                            }
+                            
+                            dylibs.append(item)
+                            
+                            if requiredFiles.contains(item.lastPathComponent) {
+                                foundRequiredFiles.insert(item.lastPathComponent)
+                            }
+                        }
+                        
+                        for name in requiredFiles.sorted() {
+                            guard foundRequiredFiles.contains(name) else {
+                                throw IDEImportWorker.toolchainError(
+                                    "Required Toolchain library was not found: \(name)",
+                                    code: 202
+                                )
+                            }
+                        }
+                        
+                        guard !dylibs.isEmpty else {
+                            throw IDEImportWorker.toolchainError(
+                                "No Toolchain dylibs were found in the selected directory or its subdirectories.",
+                                code: 203
+                            )
+                        }
+                        
+                        return dylibs.sorted {
+                            $0.standardizedFileURL.path <
+                                $1.standardizedFileURL.path
+                        }
+                    }
+                    
+                    let sourceDylibs = try scanToolchainDirectory(
+                        standardizedSourceURL
+                    )
+                    
+                    // MARK: - Create Staging Directory
+                    
+                    try fm.createDirectory(
+                        at: stagedURL,
+                        withIntermediateDirectories: true
+                    )
+                    
+                    var copiedPaths = Set<String>()
+                    
+                    for sourceFile in sourceDylibs {
+                        
+                        let standardizedFile =
+                        sourceFile.standardizedFileURL
+                        
+                        let sourcePath =
+                        standardizedFile.path
+                        
+                        guard sourcePath.hasPrefix(sourceRootPath + "/") else {
+                            throw IDEImportWorker.toolchainError(
+                                "A dylib is outside the selected directory.",
+                                code: 242
+                            )
+                        }
+                        
+                        let relativePath = String(
+                            sourcePath.dropFirst(sourceRootPath.count + 1)
+                        )
+                        
+                        let components = relativePath.split(
+                            separator: "/"
+                        )
+                        
+                        guard !components.isEmpty,
+                              !components.contains(".."),
+                              !components.contains("."),
+                              !relativePath.hasPrefix("/") else {
+                            
+                            throw IDEImportWorker.toolchainError(
+                                "Invalid Toolchain file path: \(relativePath)",
+                                code: 243
+                            )
+                        }
+                        
+                        guard copiedPaths.insert(relativePath).inserted else {
+                            throw IDEImportWorker.toolchainError(
+                                "Duplicate Toolchain file path: \(relativePath)",
+                                code: 244
+                            )
+                        }
+                        
+                        let destinationURL = stagedURL
+                            .appendingPathComponent(relativePath)
+                        
+                        try fm.createDirectory(
+                            at: destinationURL.deletingLastPathComponent(),
+                            withIntermediateDirectories: true
+                        )
+                        
+                        try fm.copyItem(
+                            at: standardizedFile,
+                            to: destinationURL
+                        )
+                    }
+                    
+                    // MARK: - Validate Staged Files
+                    
+                    let stagedDylibs = try scanToolchainDirectory(
+                        stagedURL
+                    )
+                    
+                    guard stagedDylibs.count == sourceDylibs.count else {
+                        throw IDEImportWorker.toolchainError(
+                            "The staged Toolchain does not contain all discovered dylibs.",
+                            code: 245
+                        )
+                    }
+                    
+                    guard let toolkitURL = stagedDylibs.first(
+                        where: {
+                            $0.lastPathComponent == "libToolchainKit.dylib"
+                        }
+                    ) else {
+                        throw IDEImportWorker.toolchainError(
+                            "libToolchainKit.dylib is missing.",
+                            code: 246
+                        )
+                    }
+                    
+                    guard stagedDylibs.contains(
+                        where: {
+                            $0.lastPathComponent == "libclang_rt.ios_dynamic.dylib"
+                        }
+                    ) else {
+                        throw IDEImportWorker.toolchainError(
+                            "libclang_rt.ios_dynamic.dylib is missing.",
+                            code: 247
+                        )
+                    }
+                    
+                    let stagedRootPath =
+                    stagedURL.standardizedFileURL.path
+                    
+                    let toolkitPath =
+                    toolkitURL.standardizedFileURL.path
+                    
+                    guard toolkitPath.hasPrefix(stagedRootPath + "/") else {
+                        throw IDEImportWorker.toolchainError(
+                            "Invalid Toolchain library path.",
+                            code: 248
+                        )
+                    }
+                    
+                    let toolkitRelativePath = String(
+                        toolkitPath.dropFirst(stagedRootPath.count + 1)
+                    )
+                    
+                    // MARK: - Prepare Manifest Path
+                    
+                    let installedToolkitURL =
+                    toolchainRoot.appendingPathComponent(
+                        toolkitRelativePath
+                    )
+                    
+                    let relativePath =
+                    try IDEImportWorker.workspaceRelativePath(
+                        for: installedToolkitURL,
+                        workspaceRoot: workspaceRoot
+                    )
+                    
+                    // MARK: - Backup Existing Toolchain
+                    
+                    if fm.fileExists(atPath: toolchainRoot.path) {
+                        
+                        try fm.moveItem(
+                            at: toolchainRoot,
+                            to: backupURL
+                        )
+                        
+                        oldMoved = true
+                    }
+                    
+                    // MARK: - Install New Toolchain
+                    
+                    try fm.moveItem(
+                        at: stagedURL,
+                        to: toolchainRoot
+                    )
+                    
+                    newInstalled = true
+                    
+                    // MARK: - Import Completed
+                    
+                    if oldMoved {
+                        try? fm.removeItem(at: backupURL)
+                        oldMoved = false
+                    }
+                    
+                    return IDEImportToolchainOutcome.success(
+                        relativePath: relativePath
+                    )
+                    
+                } catch {
+                    
+                    // MARK: - Rollback
+                    
+                    let originalError = error.localizedDescription
+                    
+                    if newInstalled {
+                        try? fm.removeItem(at: toolchainRoot)
+                    }
+                    
+                    if oldMoved,
+                       fm.fileExists(atPath: backupURL.path) {
+                        
+                        do {
+                            
+                            try fm.moveItem(
+                                at: backupURL,
+                                to: toolchainRoot
+                            )
+                            
+                            oldMoved = false
+                            
+                        } catch {
+                            
+                            try? fm.removeItem(at: stagedURL)
+                            
+                            return IDEImportToolchainOutcome.rollbackFailure(
+                                message: "Toolchain import failed and the previous Toolchain could not be restored: \(error.localizedDescription)"
+                            )
+                        }
+                    }
+                    
+                    try? fm.removeItem(at: stagedURL)
+                    
+                    return IDEImportToolchainOutcome.failure(
+                        message: originalError
                     )
                 }
-                
-                let relativePath = String(
-                    sourcePath.dropFirst(sourceRootPath.count + 1)
-                )
-                
-                let components = relativePath.split(
-                    separator: "/"
-                )
-                
-                guard !components.isEmpty,
-                      !components.contains(".."),
-                      !components.contains("."),
-                      !relativePath.hasPrefix("/") else {
-                    throw toolchainError(
-                        "Invalid Toolchain file path: \(relativePath)",
-                        code: 243
-                    )
-                }
-                
-                guard copiedPaths.insert(relativePath).inserted else {
-                    throw toolchainError(
-                        "Duplicate Toolchain file path: \(relativePath)",
-                        code: 244
-                    )
-                }
-                
-                let destinationURL =
-                stagedURL.appendingPathComponent(relativePath)
-                
-                try fm.createDirectory(
-                    at: destinationURL.deletingLastPathComponent(),
-                    withIntermediateDirectories: true
-                )
-                
-                try fm.copyItem(
-                    at: standardizedFile,
-                    to: destinationURL
-                )
             }
             
-            // MARK: - Validate Staged Files
+        } catch {
             
-            let stagedDylibs =
-            try validateToolchainDirectory(stagedURL)
-            
-            guard stagedDylibs.count == sourceDylibs.count else {
-                throw toolchainError(
-                    "The staged Toolchain does not contain all discovered dylibs.",
-                    code: 245
-                )
-            }
-            
-            guard let toolkitURL = stagedDylibs.first(
-                where: {
-                    $0.lastPathComponent == "libToolchainKit.dylib"
-                }
-            ) else {
-                throw toolchainError(
-                    "libToolchainKit.dylib is missing.",
-                    code: 246
-                )
-            }
-            
-            guard stagedDylibs.contains(
-                where: {
-                    $0.lastPathComponent == "libclang_rt.ios_dynamic.dylib"
-                }
-            ) else {
-                throw toolchainError(
-                    "libclang_rt.ios_dynamic.dylib is missing.",
-                    code: 247
-                )
-            }
-            
-            let stagedRootPath =
-            stagedURL.standardizedFileURL.path
-            
-            let toolkitPath =
-            toolkitURL.standardizedFileURL.path
-            
-            guard toolkitPath.hasPrefix(stagedRootPath + "/") else {
-                throw toolchainError(
-                    "Invalid Toolchain library path.",
-                    code: 248
-                )
-            }
-            
-            let toolkitRelativePath = String(
-                toolkitPath.dropFirst(stagedRootPath.count + 1)
-            )
-            
-            // MARK: - Prepare Manifest Path
-            
-            let installedToolkitURL =
-            toolchainRoot.appendingPathComponent(
-                toolkitRelativePath
-            )
-            
-            // MARK: - Backup Existing Toolchain
-            
-            if fm.fileExists(atPath: toolchainRoot.path) {
-                
-                try fm.moveItem(
-                    at: toolchainRoot,
-                    to: backupURL
-                )
-                
-                oldMoved = true
-            }
-            
-            // MARK: - Install New Toolchain
-            
-            try fm.moveItem(
-                at: stagedURL,
-                to: toolchainRoot
-            )
-            
-            newInstalled = true
-            
-            // MARK: - Update Manifest
-            
-            manifest.dylibPath = try workspaceRelativePath(
-                for: installedToolkitURL
-            )
-            
+            manifest = previousManifest
             saveManifest()
             
-            // MARK: - Import Completed
+            toolchainStatus = "Import Failed"
+            lastError =
+            "Failed to import Toolchain: \(error.localizedDescription)"
             
-            // Loading is intentionally handled separately.
-            // Import success only means the dylib files
-            // have been copied and installed successfully.
+            return false
+        }
+        
+        // MARK: - Update MainActor State
+        
+        switch outcome {
             
-            if oldMoved {
-                try? fm.removeItem(at: backupURL)
-                oldMoved = false
-            }
+        case .success(let relativePath):
+            
+            manifest.dylibPath = relativePath
+            saveManifest()
             
             toolchainStatus = "Toolchain Imported"
             lastError = nil
             
             return true
             
-        } catch {
-            
-            // MARK: - Rollback
-            
-            if newInstalled {
-                try? fm.removeItem(at: toolchainRoot)
-            }
-            
-            if oldMoved,
-               fm.fileExists(atPath: backupURL.path) {
-                
-                do {
-                    
-                    try fm.moveItem(
-                        at: backupURL,
-                        to: toolchainRoot
-                    )
-                    
-                    oldMoved = false
-                    
-                } catch {
-                    
-                    manifest = previousManifest
-                    saveManifest()
-                    
-                    lastError =
-                    "Toolchain import failed and the previous Toolchain could not be restored: \(error.localizedDescription)"
-                    
-                    toolchainStatus = "Rollback Failed"
-                    
-                    try? fm.removeItem(at: stagedURL)
-                    
-                    return false
-                }
-            }
+        case .failure(let message):
             
             manifest = previousManifest
             saveManifest()
             
-            try? fm.removeItem(at: stagedURL)
-            
             toolchainStatus = "Import Failed"
+            lastError = "Failed to import Toolchain: \(message)"
             
-            lastError =
-            "Failed to import Toolchain: \(error.localizedDescription)"
+            return false
+            
+        case .rollbackFailure(let message):
+            
+            manifest = previousManifest
+            saveManifest()
+            
+            toolchainStatus = "Rollback Failed"
+            lastError = message
             
             return false
         }
     }
-    
-    
-    
-    
+
     // MARK: - Legacy Single Dylib Import
     
     public func importToolchainDylib(
         from sourceURL: URL
-    ) {
-        
-        let accessing = sourceURL.startAccessingSecurityScopedResource()
-        
-        defer {
-            if accessing {
-                sourceURL.stopAccessingSecurityScopedResource()
-            }
-        }
+    ) async {
         
         let destinationURL = toolchainRoot
             .appendingPathComponent("swifttoolchain.dylib")
@@ -1607,35 +1718,51 @@ public final class IDECore: ObservableObject {
         let temporaryURL = toolchainRoot
             .appendingPathComponent(".swifttoolchain-\(UUID().uuidString).dylib")
         
+        let workspaceRoot = workspaceRoot
+        
+        bridge.unload()
+        
         do {
-            
-            bridge.unload()
-            
-            try fm.copyItem(
-                at: sourceURL,
-                to: temporaryURL
-            )
-            
-            if fm.fileExists(atPath: destinationURL.path) {
-                try fm.removeItem(at: destinationURL)
+            try await IDEImportWorker.run {
+                let fm = FileManager.default
+                
+                let accessing = sourceURL.startAccessingSecurityScopedResource()
+                defer {
+                    if accessing {
+                        sourceURL.stopAccessingSecurityScopedResource()
+                    }
+                }
+                
+                do {
+                    try fm.copyItem(
+                        at: sourceURL,
+                        to: temporaryURL
+                    )
+                    
+                    if fm.fileExists(atPath: destinationURL.path) {
+                        try fm.removeItem(at: destinationURL)
+                    }
+                    
+                    try fm.moveItem(
+                        at: temporaryURL,
+                        to: destinationURL
+                    )
+                } catch {
+                    try? fm.removeItem(at: temporaryURL)
+                    throw error
+                }
             }
             
-            try fm.moveItem(
-                at: temporaryURL,
-                to: destinationURL
+            manifest.dylibPath = try IDEImportWorker.workspaceRelativePath(
+                for: destinationURL,
+                workspaceRoot: workspaceRoot
             )
             
-            manifest.dylibPath = try workspaceRelativePath(
-                for: destinationURL
-            )
             saveManifest()
             
             _ = loadToolchain(at: destinationURL)
             
         } catch {
-            
-            try? fm.removeItem(at: temporaryURL)
-            
             lastError =
             "Failed to import swifttoolchain.dylib: \(error.localizedDescription)"
         }
@@ -1646,15 +1773,11 @@ public final class IDECore: ObservableObject {
     public func importSDKDirectory(
         from sourceURL: URL,
         versionLabel: String = "iOS.sdk"
-    ) {
+    ) async {
         
-        let accessing = sourceURL.startAccessingSecurityScopedResource()
-        
-        defer {
-            if accessing {
-                sourceURL.stopAccessingSecurityScopedResource()
-            }
-        }
+        let previousManifest = manifest
+        let workspaceRoot = workspaceRoot
+        let sdkRoot = sdkRoot
         
         let targetSDKDir = sdkRoot.appendingPathComponent(
             "iPhoneOS.sdk",
@@ -1671,325 +1794,343 @@ public final class IDECore: ObservableObject {
             isDirectory: true
         )
         
-        let previousManifest = manifest
-        var oldMoved = false
-        var newInstalled = false
+        let outcome: IDESDKImportOutcome
         
         do {
+            outcome = try await IDEImportWorker.run {
+            let fm = FileManager.default
             
-            // MARK: - Validate Source
-            
-            guard isDirectory(sourceURL) else {
-                throw toolchainError(
-                    "The selected SDK location is not a directory.",
-                    code: 220
-                )
-            }
-            
-            let standardizedSource = sourceURL.standardizedFileURL
-            let standardizedTarget = targetSDKDir.standardizedFileURL
-            
-            guard standardizedSource != standardizedTarget else {
-                throw toolchainError(
-                    "The selected SDK is already installed at the destination.",
-                    code: 222
-                )
-            }
-            
-            // MARK: - Stage SDK
-            
-            try fm.copyItem(
-                at: standardizedSource,
-                to: temporarySDKDir
-            )
-            
-            let systemDirectory = temporarySDKDir.appendingPathComponent(
-                "System",
-                isDirectory: true
-            )
-            
-            let usrDirectory = temporarySDKDir.appendingPathComponent(
-                "usr",
-                isDirectory: true
-            )
-            
-            guard isDirectory(systemDirectory),
-                  isDirectory(usrDirectory) else {
-                throw toolchainError(
-                    "The selected folder does not appear to be a complete iOS SDK.",
-                    code: 221
-                )
-            }
-            
-            // MARK: - Normalize TAPI Target Lists
-            //
-            // Match Appwright's make-sdk-slice.py behavior:
-            // - Remove arm64e.x1-ios.
-            // - Add arm64-ios when arm64e-ios exists.
-            //
-            // Only .tbd files in the staged SDK are modified.
-            // The original imported SDK remains untouched.
-            
-            let pattern = try NSRegularExpression(
-                pattern: #"\[([^\[\]]*-ios[^\[\]]*)\]"#,
-                options: []
-            )
-            
-            func normalizeTBD(_ content: String) -> String {
-                
-                let source = content as NSString
-                
-                let matches = pattern.matches(
-                    in: content,
-                    range: NSRange(
-                        location: 0,
-                        length: source.length
-                    )
-                )
-                
-                var result = content
-                
-                for match in matches.reversed() {
-                    
-                    guard match.numberOfRanges > 1 else {
-                        continue
-                    }
-                    
-                    let targetRange = match.range(at: 1)
-                    let targetText = source.substring(
-                        with: targetRange
-                    )
-                    
-                    var targets = targetText
-                        .split(separator: ",")
-                        .map {
-                            $0.trimmingCharacters(
-                                in: .whitespacesAndNewlines
-                            )
-                        }
-                        .filter {
-                            !$0.isEmpty
-                        }
-                    
-                    targets.removeAll {
-                        $0.hasPrefix("arm64e.x1-")
-                    }
-                    
-                    if targets.contains("arm64e-ios"),
-                       !targets.contains("arm64-ios") {
-                        targets.insert("arm64-ios", at: 0)
-                    }
-                    
-                    let replacement = "[ " +
-                    targets.joined(separator: ", ") +
-                    " ]"
-                    
-                    let fullRange = match.range(at: 0)
-                    
-                    if let range = Range(fullRange, in: result) {
-                        result.replaceSubrange(
-                            range,
-                            with: replacement
-                        )
-                    }
+            let accessing = sourceURL.startAccessingSecurityScopedResource()
+            defer {
+                if accessing {
+                    sourceURL.stopAccessingSecurityScopedResource()
                 }
-                
-                return result
             }
             
-            guard let enumerator = fm.enumerator(
-                at: temporarySDKDir,
-                includingPropertiesForKeys: [
-                    .isRegularFileKey,
-                    .isSymbolicLinkKey
-                ],
-                options: []
-            ) else {
-                throw toolchainError(
-                    "Unable to scan the imported SDK.",
-                    code: 223
-                )
-            }
+            var oldMoved = false
+            var newInstalled = false
             
-            var normalizedCount = 0
-            
-            while let fileURL = enumerator.nextObject() as? URL {
+            do {
                 
-                guard fileURL.pathExtension.lowercased() == "tbd" else {
-                    continue
-                }
+                // MARK: - Validate Source
                 
-                let values = try fileURL.resourceValues(
-                    forKeys: [
-                        .isRegularFileKey,
-                        .isSymbolicLinkKey
-                    ]
-                )
-                
-                guard values.isSymbolicLink != true,
-                      values.isRegularFile == true else {
-                    continue
-                }
-                
-                let originalData = try Data(contentsOf: fileURL)
-                
-                guard let originalText = String(
-                    data: originalData,
-                    encoding: .utf8
-                ) else {
-                    throw toolchainError(
-                        "Unable to read SDK stub file: \(fileURL.lastPathComponent)",
-                        code: 224
+                guard IDEImportWorker.isDirectory(sourceURL) else {
+                    throw IDEImportWorker.toolchainError(
+                        "The selected SDK location is not a directory.",
+                        code: 220
                     )
                 }
                 
-                let normalizedText = normalizeTBD(originalText)
+                let standardizedSource = sourceURL.standardizedFileURL
+                let standardizedTarget = targetSDKDir.standardizedFileURL
                 
-                if normalizedText != originalText {
-                    
-                    guard let normalizedData = normalizedText.data(
-                        using: .utf8
-                    ) else {
-                        throw toolchainError(
-                            "Unable to encode SDK stub file: \(fileURL.lastPathComponent)",
-                            code: 225
-                        )
-                    }
-                    
-                    try normalizedData.write(
-                        to: fileURL,
-                        options: .atomic
+                guard standardizedSource != standardizedTarget else {
+                    throw IDEImportWorker.toolchainError(
+                        "The selected SDK is already installed at the destination.",
+                        code: 222
                     )
-                    
-                    normalizedCount += 1
                 }
-            }
-            
-            // MARK: - Validate Staged SDK
-            
-            guard isDirectory(
-                temporarySDKDir.appendingPathComponent(
+                
+                // MARK: - Stage SDK
+                
+                try fm.copyItem(
+                    at: standardizedSource,
+                    to: temporarySDKDir
+                )
+                
+                let systemDirectory = temporarySDKDir.appendingPathComponent(
                     "System",
                     isDirectory: true
                 )
-            ), isDirectory(
-                temporarySDKDir.appendingPathComponent(
+                
+                let usrDirectory = temporarySDKDir.appendingPathComponent(
                     "usr",
                     isDirectory: true
                 )
-            ) else {
-                throw toolchainError(
-                    "The staged iOS SDK is incomplete.",
-                    code: 226
+                
+                guard IDEImportWorker.isDirectory(systemDirectory),
+                      IDEImportWorker.isDirectory(usrDirectory) else {
+                    throw IDEImportWorker.toolchainError(
+                        "The selected folder does not appear to be a complete iOS SDK.",
+                        code: 221
+                    )
+                }
+                
+                // MARK: - Normalize TAPI Target Lists
+                
+                let pattern = try NSRegularExpression(
+                    pattern: #"\[([^\[\]]*-ios[^\[\]]*)\]"#,
+                    options: []
                 )
-            }
-            
-            // MARK: - Backup Existing SDK
-            
-            if fm.fileExists(atPath: targetSDKDir.path) {
                 
-                try fm.moveItem(
-                    at: targetSDKDir,
-                    to: backupSDKDir
-                )
-                
-                oldMoved = true
-            }
-            
-            // MARK: - Install SDK
-            
-            try fm.moveItem(
-                at: temporarySDKDir,
-                to: targetSDKDir
-            )
-            
-            newInstalled = true
-            
-            // MARK: - Update Manifest
-            
-            manifest.sdkPath = try workspaceRelativePath(
-                for: targetSDKDir
-            )
-            
-            manifest.sdkVersion = versionLabel
-            
-            saveManifest()
-            
-            // MARK: - Remove Backup
-            
-            if oldMoved {
-                try? fm.removeItem(at: backupSDKDir)
-                oldMoved = false
-            }
-            
-            lastError = nil
-            
-        } catch {
-            
-            // MARK: - Rollback
-            
-            if newInstalled {
-                try? fm.removeItem(at: targetSDKDir)
-            }
-            
-            if oldMoved,
-               fm.fileExists(atPath: backupSDKDir.path) {
-                
-                do {
+                func normalizeTBD(_ content: String) -> String {
                     
-                    try fm.moveItem(
-                        at: backupSDKDir,
-                        to: targetSDKDir
+                    let source = content as NSString
+                    
+                    let matches = pattern.matches(
+                        in: content,
+                        range: NSRange(
+                            location: 0,
+                            length: source.length
+                        )
                     )
                     
-                    oldMoved = false
+                    var result = content
                     
-                } catch {
+                    for match in matches.reversed() {
+                        
+                        guard match.numberOfRanges > 1 else {
+                            continue
+                        }
+                        
+                        let targetRange = match.range(at: 1)
+                        let targetText = source.substring(
+                            with: targetRange
+                        )
+                        
+                        var targets = targetText
+                            .split(separator: ",")
+                            .map {
+                                $0.trimmingCharacters(
+                                    in: .whitespacesAndNewlines
+                                )
+                            }
+                            .filter {
+                                !$0.isEmpty
+                            }
+                        
+                        targets.removeAll {
+                            $0.hasPrefix("arm64e.x1-")
+                        }
+                        
+                        if targets.contains("arm64e-ios"),
+                           !targets.contains("arm64-ios") {
+                            targets.insert("arm64-ios", at: 0)
+                        }
+                        
+                        let replacement = "[ " +
+                        targets.joined(separator: ", ") +
+                        " ]"
+                        
+                        let fullRange = match.range(at: 0)
+                        
+                        if let range = Range(fullRange, in: result) {
+                            result.replaceSubrange(
+                                range,
+                                with: replacement
+                            )
+                        }
+                    }
                     
-                    manifest = previousManifest
-                    saveManifest()
-                    
-                    lastError =
-                """
-                SDK import failed and the previous SDK could not be restored: \
-                \(error.localizedDescription)
-                """
-                    
-                    try? fm.removeItem(at: temporarySDKDir)
-                    return
+                    return result
                 }
+                
+                // MARK: - Scan and Normalize TBD Files
+                
+                guard let enumerator = fm.enumerator(
+                    at: temporarySDKDir,
+                    includingPropertiesForKeys: [
+                        .isRegularFileKey,
+                        .isSymbolicLinkKey
+                    ],
+                    options: []
+                ) else {
+                    throw IDEImportWorker.toolchainError(
+                        "Unable to scan the imported SDK.",
+                        code: 223
+                    )
+                }
+                
+                while let fileURL = enumerator.nextObject() as? URL {
+                    
+                    guard fileURL.pathExtension.lowercased() == "tbd" else {
+                        continue
+                    }
+                    
+                    let values = try fileURL.resourceValues(
+                        forKeys: [
+                            .isRegularFileKey,
+                            .isSymbolicLinkKey
+                        ]
+                    )
+                    
+                    guard values.isSymbolicLink != true,
+                          values.isRegularFile == true else {
+                        continue
+                    }
+                    
+                    let originalData = try Data(contentsOf: fileURL)
+                    
+                    guard let originalText = String(
+                        data: originalData,
+                        encoding: .utf8
+                    ) else {
+                        throw IDEImportWorker.toolchainError(
+                            "Unable to read SDK stub file: \(fileURL.lastPathComponent)",
+                            code: 224
+                        )
+                    }
+                    
+                    let normalizedText = normalizeTBD(originalText)
+                    
+                    if normalizedText != originalText {
+                        
+                        guard let normalizedData = normalizedText.data(
+                            using: .utf8
+                        ) else {
+                            throw IDEImportWorker.toolchainError(
+                                "Unable to encode SDK stub file: \(fileURL.lastPathComponent)",
+                                code: 225
+                            )
+                        }
+                        
+                        try normalizedData.write(
+                            to: fileURL,
+                            options: .atomic
+                        )
+                    }
+                }
+                
+                // MARK: - Validate Staged SDK
+                
+                guard IDEImportWorker.isDirectory(
+                    temporarySDKDir.appendingPathComponent(
+                        "System",
+                        isDirectory: true
+                    )
+                ), IDEImportWorker.isDirectory(
+                    temporarySDKDir.appendingPathComponent(
+                        "usr",
+                        isDirectory: true
+                    )
+                ) else {
+                    throw IDEImportWorker.toolchainError(
+                        "The staged iOS SDK is incomplete.",
+                        code: 226
+                    )
+                }
+                
+                // MARK: - Backup Existing SDK
+                
+                if fm.fileExists(atPath: targetSDKDir.path) {
+                    
+                    try fm.moveItem(
+                        at: targetSDKDir,
+                        to: backupSDKDir
+                    )
+                    
+                    oldMoved = true
+                }
+                
+                // MARK: - Install SDK
+                
+                try fm.moveItem(
+                    at: temporarySDKDir,
+                    to: targetSDKDir
+                )
+                
+                newInstalled = true
+                
+                // MARK: - Remove Backup
+                
+                if oldMoved {
+                    try? fm.removeItem(at: backupSDKDir)
+                    oldMoved = false
+                }
+                
+                let relativePath = try IDEImportWorker.workspaceRelativePath(
+                    for: targetSDKDir,
+                    workspaceRoot: workspaceRoot
+                )
+                
+                return IDESDKImportOutcome.success(
+                    relativePath: relativePath
+                )
+                
+            } catch {
+                
+                let originalError = error.localizedDescription
+                
+                // MARK: - Rollback
+                
+                if newInstalled {
+                    try? fm.removeItem(at: targetSDKDir)
+                }
+                
+                if oldMoved,
+                   fm.fileExists(atPath: backupSDKDir.path) {
+                    
+                    do {
+                        try fm.moveItem(
+                            at: backupSDKDir,
+                            to: targetSDKDir
+                        )
+                        
+                        oldMoved = false
+                        
+                    } catch {
+                        
+                        try? fm.removeItem(at: temporarySDKDir)
+                        
+                        return .rollbackFailure(
+                        message: """
+                        SDK import failed and the previous SDK could not be restored: \
+                        \(error.localizedDescription)
+                        """
+                        )
+                    }
+                }
+                
+                try? fm.removeItem(at: temporarySDKDir)
+                
+                return .failure(message: originalError)
             }
-            
+            }
+        } catch {
             manifest = previousManifest
             saveManifest()
             
-            try? fm.removeItem(at: temporarySDKDir)
+            lastError = "Failed to import SDK: \(error.localizedDescription)"
+            return
+        }
+        
+        // MARK: - Update MainActor State
+        
+        switch outcome {
             
-            lastError =
-            "Failed to import SDK: \(error.localizedDescription)"
+        case .success(let relativePath):
+            manifest.sdkPath = relativePath
+            manifest.sdkVersion = versionLabel
+            saveManifest()
+            lastError = nil
+            
+        case .failure(let message):
+            manifest = previousManifest
+            saveManifest()
+            
+            lastError = "Failed to import SDK: \(message)"
+            
+        case .rollbackFailure(let message):
+            manifest = previousManifest
+            saveManifest()
+            
+            lastError = message
         }
     }
     
     
     // MARK: - ResourceDir Selection
-    public func importResourceDirectory(
-        from sourceURL: URL
-    ) {
+    public func importResourceDirectory(from sourceURL: URL) async {
         
-        let accessing = sourceURL.startAccessingSecurityScopedResource()
+        let previousManifest = manifest
+        let workspaceRoot = workspaceRoot
         
-        defer {
-            if accessing {
-                sourceURL.stopAccessingSecurityScopedResource()
-            }
-        }
-        
-        let targetURL = workspaceRoot.appendingPathComponent(
+        let targetResourceDir = workspaceRoot.appendingPathComponent(
             "ResourceDir",
             isDirectory: true
         )
         
-        let stagedURL = workspaceRoot.appendingPathComponent(
+        let stagingURL = workspaceRoot.appendingPathComponent(
             ".resource-staged-\(UUID().uuidString)",
             isDirectory: true
         )
@@ -1999,171 +2140,201 @@ public final class IDECore: ObservableObject {
             isDirectory: true
         )
         
-        var oldMoved = false
-        var newInstalled = false
-        
-        let previousManifest = manifest
+        let outcome: IDEResourceImportOutcome
         
         do {
+            outcome = try await IDEImportWorker.run {
+            let fm = FileManager.default
             
-            guard isDirectory(sourceURL) else {
-                throw toolchainError(
-                    "The selected location is not a ResourceDir directory.",
-                    code: 260
-                )
-            }
-            
-            // Validate the original ResourceDir structure.
-            
-            let sourceRoot = sourceURL.standardizedFileURL
-            
-            let clangDirectory = sourceRoot
-                .appendingPathComponent("clang", isDirectory: true)
-            
-            let includeDirectory = clangDirectory
-                .appendingPathComponent("include", isDirectory: true)
-            
-            let runtimeLibrary = sourceRoot
-                .appendingPathComponent("libclang_rt.ios.a")
-            
-            guard isDirectory(clangDirectory),
-                  isDirectory(includeDirectory) else {
-                throw toolchainError(
-                """
-                Invalid ResourceDir structure.
-                Expected: clang/include/
-                """,
-                code: 261
-                )
-            }
-            
-            let runtimeValues = try runtimeLibrary.resourceValues(
-                forKeys: [.isRegularFileKey, .isSymbolicLinkKey]
-            )
-            
-            guard runtimeValues.isRegularFile == true,
-                  runtimeValues.isSymbolicLink != true else {
-                throw toolchainError(
-                    "libclang_rt.ios.a is missing or invalid.",
-                    code: 262
-                )
-            }
-            
-            // Create a complete staged copy.
-            
-            let copiedCount = try collectResourceHeaders(
-                from: sourceRoot,
-                to: stagedURL
-            )
-            
-            guard copiedCount > 0 else {
-                throw toolchainError(
-                    "ResourceDir contains no files.",
-                    code: 263
-                )
-            }
-            
-            // Validate the staged directory.
-            
-            let stagedClang = stagedURL
-                .appendingPathComponent("clang", isDirectory: true)
-            
-            let stagedInclude = stagedClang
-                .appendingPathComponent("include", isDirectory: true)
-            
-            let stagedRuntime = stagedURL
-                .appendingPathComponent("libclang_rt.ios.a")
-            
-            guard isDirectory(stagedClang),
-                  isDirectory(stagedInclude),
-                  fm.fileExists(atPath: stagedRuntime.path) else {
-                throw toolchainError(
-                    "The imported ResourceDir is incomplete.",
-                    code: 264
-                )
-            }
-            
-            // Backup the existing ResourceDir.
-            
-            if fm.fileExists(atPath: targetURL.path) {
-                try fm.moveItem(
-                    at: targetURL,
-                    to: backupURL
-                )
-                
-                oldMoved = true
-            }
-            
-            // Install the new ResourceDir.
-            
-            try fm.moveItem(
-                at: stagedURL,
-                to: targetURL
-            )
-            
-            newInstalled = true
-            
-            // Update manifest only after installation succeeds.
-            
-            manifest.resourceDirPath = try workspaceRelativePath(
-                for: targetURL
-            )
-            
-            manifest.resourceDirBookmark = nil
-            
-            saveManifest()
-            
-            // Remove backup after successful installation.
-            
-            if oldMoved {
-                try? fm.removeItem(at: backupURL)
-                oldMoved = false
-            }
-            
-            lastError = nil
-            
-        } catch {
-            
-            // Roll back the new installation.
-            
-            if newInstalled {
-                try? fm.removeItem(at: targetURL)
-            }
-            
-            if oldMoved,
-               fm.fileExists(atPath: backupURL.path) {
-                
-                do {
-                    try fm.moveItem(
-                        at: backupURL,
-                        to: targetURL
-                    )
-                    
-                    oldMoved = false
-                    
-                } catch {
-                    
-                    manifest = previousManifest
-                    saveManifest()
-                    
-                    lastError =
-                """
-                ResourceDir import failed and the previous directory \
-                could not be restored: \(error.localizedDescription)
-                """
-                    
-                    try? fm.removeItem(at: stagedURL)
-                    return
+            let accessing = sourceURL.startAccessingSecurityScopedResource()
+            defer {
+                if accessing {
+                    sourceURL.stopAccessingSecurityScopedResource()
                 }
             }
             
+            var oldMoved = false
+            var newInstalled = false
+            
+            do {
+                
+                // MARK: - Validate Source
+                
+                guard IDEImportWorker.isDirectory(sourceURL) else {
+                    throw IDEImportWorker.toolchainError(
+                        "The selected ResourceDir location is not a directory.",
+                        code: 230
+                    )
+                }
+                
+                let clangIncludeURL = sourceURL
+                    .appendingPathComponent("clang", isDirectory: true)
+                    .appendingPathComponent("include", isDirectory: true)
+                
+                let runtimeURL = sourceURL
+                    .appendingPathComponent("libclang_rt.ios.a")
+                
+                guard IDEImportWorker.isDirectory(clangIncludeURL) else {
+                    throw IDEImportWorker.toolchainError(
+                        "ResourceDir is missing clang/include.",
+                        code: 231
+                    )
+                }
+                
+                let runtimeValues = try runtimeURL.resourceValues(
+                    forKeys: [
+                        .isRegularFileKey,
+                        .isSymbolicLinkKey
+                    ]
+                )
+                
+                guard runtimeValues.isSymbolicLink != true,
+                      runtimeValues.isRegularFile == true else {
+                    throw IDEImportWorker.toolchainError(
+                        "ResourceDir is missing a valid libclang_rt.ios.a.",
+                        code: 232
+                    )
+                }
+                
+                // MARK: - Stage ResourceDir
+                
+                let copiedHeaderCount = try IDEImportWorker.collectResourceHeaders(
+                    from: sourceURL,
+                    to: stagingURL
+                )
+                
+                guard copiedHeaderCount > 0 else {
+                    throw IDEImportWorker.toolchainError(
+                        "No Clang resource headers were found.",
+                        code: 233
+                    )
+                }
+                
+                // MARK: - Validate Staged ResourceDir
+                
+                let stagedIncludeURL = stagingURL
+                    .appendingPathComponent("clang", isDirectory: true)
+                    .appendingPathComponent("include", isDirectory: true)
+                
+                let stagedRuntimeURL = stagingURL
+                    .appendingPathComponent("libclang_rt.ios.a")
+                
+                let stagedRuntimeValues = try stagedRuntimeURL.resourceValues(
+                    forKeys: [
+                        .isRegularFileKey,
+                        .isSymbolicLinkKey
+                    ]
+                )
+                
+                guard IDEImportWorker.isDirectory(stagedIncludeURL),
+                      stagedRuntimeValues.isSymbolicLink != true,
+                      stagedRuntimeValues.isRegularFile == true else {
+                    throw IDEImportWorker.toolchainError(
+                        "The staged ResourceDir is incomplete.",
+                        code: 234
+                    )
+                }
+                
+                // MARK: - Backup Existing ResourceDir
+                
+                if fm.fileExists(atPath: targetResourceDir.path) {
+                    try fm.moveItem(
+                        at: targetResourceDir,
+                        to: backupURL
+                    )
+                    oldMoved = true
+                }
+                
+                // MARK: - Install ResourceDir
+                
+                try fm.moveItem(
+                    at: stagingURL,
+                    to: targetResourceDir
+                )
+                newInstalled = true
+                
+                // MARK: - Remove Backup
+                
+                if oldMoved {
+                    try? fm.removeItem(at: backupURL)
+                    oldMoved = false
+                }
+                
+                let relativePath = try IDEImportWorker.workspaceRelativePath(
+                    for: targetResourceDir,
+                    workspaceRoot: workspaceRoot
+                )
+                
+                return IDEResourceImportOutcome.success(
+                    relativePath: relativePath
+                )
+                
+            } catch {
+                
+                // MARK: - Rollback
+                
+                let originalError = error.localizedDescription
+                
+                if newInstalled {
+                    try? fm.removeItem(at: targetResourceDir)
+                }
+                
+                if oldMoved,
+                   fm.fileExists(atPath: backupURL.path) {
+                    
+                    do {
+                        try fm.moveItem(
+                            at: backupURL,
+                            to: targetResourceDir
+                        )
+                        oldMoved = false
+                        
+                    } catch {
+                        try? fm.removeItem(at: stagingURL)
+                        
+                        return .rollbackFailure(
+                        message:  """
+                        ResourceDir import failed and the previous ResourceDir could not be restored: \
+                        \(error.localizedDescription)
+                        """
+                        )
+                    }
+                }
+                
+                try? fm.removeItem(at: stagingURL)
+                
+                return .failure(message: originalError)
+            }
+            }
+        } catch {
             manifest = previousManifest
             saveManifest()
             
-            try? fm.removeItem(at: stagedURL)
+            lastError = "Failed to import ResourceDir: \(error.localizedDescription)"
+            return
+        }
+        
+        // MARK: - Update MainActor State
+        
+        switch outcome {
             
-            lastError =
-            "Failed to import ResourceDir: \(error.localizedDescription)"
+        case .success(let relativePath):
+            manifest.resourceDirPath = relativePath
+            manifest.resourceDirBookmark = nil
+            saveManifest()
+            lastError = nil
+            
+        case .failure(let message):
+            manifest = previousManifest
+            saveManifest()
+            
+            lastError = "Failed to import ResourceDir: \(message)"
+            
+        case .rollbackFailure(let message):
+            manifest = previousManifest
+            saveManifest()
+            
+            lastError = message
         }
     }
     

@@ -116,6 +116,7 @@ public struct IDEView: View {
         NavigationStack {
             projectList
                 .navigationTitle("Projects")
+                .navigationBarTitleDisplayMode(.large)
                 .navigationDestination(for: UUID.self) { projectID in
                     ProjectDetailView(
                         projectID: projectID,
@@ -331,6 +332,7 @@ public struct IDEView: View {
                     .font(.system(size: 17))
             }
             .navigationTitle("New Project")
+            .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("Cancel") {
@@ -455,7 +457,7 @@ private struct ProjectDetailView: View {
     
     @State private var showingPhotoPicker = false
     @State private var showingBuildSheet = false
-   
+    
     private var project: IDEProject? {
         core.projects.first {
             $0.id == projectID
@@ -521,6 +523,7 @@ private struct ProjectDetailView: View {
             filesSection(currentProject)
         }
         .navigationTitle(currentProject.name)
+        .navigationBarTitleDisplayMode(.inline)
         .navigationDestination(for: ProjectRoute.self) { route in
             destinationView(for: route)
         }
@@ -686,7 +689,7 @@ private struct ProjectDetailView: View {
         }
     }
     
-
+    
     private func buildMenu(
         _ currentProject: IDEProject
     ) -> some View {
@@ -712,7 +715,7 @@ private struct ProjectDetailView: View {
         }
         .accessibilityLabel("Run and Archive Menu")
     }
-
+    
     // MARK: - Import Files
     
     private func handleFileImport(
@@ -776,6 +779,7 @@ private struct ProjectDetailView: View {
                 .font(.system(size: 17))
             }
             .navigationTitle("New File")
+            .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("Cancel") {
@@ -886,7 +890,8 @@ private struct FileEditorView: View {
     
     @State private var content = ""
     @State private var loaded = false
-    @FocusState private var isEditorFocused: Bool
+    @State private var isEditorFocused = false
+    
     private var file: IDEFile? {
         core.projects
             .first(where: { $0.id == projectID })?
@@ -908,34 +913,36 @@ private struct FileEditorView: View {
     private func editor(
         for targetFile: IDEFile
     ) -> some View {
-        TextEditor(text: $content)
-            .font(.system(size: 17, design: .monospaced))
-            .padding(.horizontal, 8)
-            .navigationTitle(targetFile.name)
-            .focused($isEditorFocused)
-            .toolbar {
-                ToolbarItem(placement: .topBarTrailing) {
-                    Button("Save") {
-                        saveContent()
-                    }
-                    .font(.system(size: 17))
+        CodeEditorView(
+            text: $content, isFocused: $isEditorFocused
+        )
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .scrollDismissesKeyboard(.interactively)
+        .navigationTitle(targetFile.name)
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            ToolbarItem(placement: .topBarTrailing) {
+                Button("Save") {
+                    saveContent()
                 }
+                .font(.system(size: 17))
+            }
+            
+            ToolbarItemGroup(placement: .keyboard) {
+                Spacer()
                 
-                ToolbarItemGroup(placement: .keyboard) {
-                    Spacer()
-                    
-                    Button("Done") {
-                        isEditorFocused = false
-                    }
-                    .font(.system(size: 17, weight: .semibold))
+                Button("Done") {
+                    isEditorFocused = false
                 }
+                .font(.system(size: 17, weight: .semibold))
             }
-            .onAppear {
-                loadContentIfNeeded(targetFile)
-            }
-            .onDisappear {
-                saveContent()
-            }
+        }
+        .onAppear {
+            loadContentIfNeeded(targetFile)
+        }
+        .onDisappear {
+            saveContent()
+        }
     }
     
     private func loadContentIfNeeded(
@@ -976,36 +983,38 @@ private struct InfoPlistEditorView: View {
     
     @State private var plistText = ""
     @State private var initialized = false
-    @FocusState private var isEditorFocused: Bool
+    @State private var isEditorFocused = false
     var body: some View {
-        TextEditor(text: $plistText)
-            .font(.system(size: 17, design: .monospaced))
-            .padding(.horizontal, 8)
-            .navigationTitle("Info.plist")
-            .focused($isEditorFocused)
-            .toolbar {
-                ToolbarItem(placement: .topBarTrailing) {
-                    Button("Save") {
-                        savePlist()
-                    }
-                    .font(.system(size: 17))
+        CodeEditorView(
+            text: $plistText, isFocused: $isEditorFocused
+        )
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .scrollDismissesKeyboard(.interactively)
+        .navigationTitle("Info.plist")
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            ToolbarItem(placement: .topBarTrailing) {
+                Button("Save") {
+                    savePlist()
                 }
+                .font(.system(size: 17))
+            }
+            
+            ToolbarItemGroup(placement: .keyboard) {
+                Spacer()
                 
-                ToolbarItemGroup(placement: .keyboard) {
-                    Spacer()
-                    
-                    Button("Done") {
-                        isEditorFocused = false
-                    }
-                    .font(.system(size: 17, weight: .semibold))
+                Button("Done") {
+                    isEditorFocused = false
                 }
+                .font(.system(size: 17, weight: .semibold))
             }
-            .onAppear {
-                loadPlistIfNeeded()
-            }
-            .onDisappear {
-                savePlist()
-            }
+        }
+        .onAppear {
+            loadPlistIfNeeded()
+        }
+        .onDisappear {
+            savePlist()
+        }
     }
     
     private func loadPlistIfNeeded() {
@@ -1059,6 +1068,7 @@ private struct BuildConsoleSheet: View {
                 ipaResult
             }
             .navigationTitle("Operation Output")
+            .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 buildConsoleToolbar
             }
@@ -1209,6 +1219,36 @@ private struct BuildConsoleSheet: View {
 }
 
 
+// MARK: - Resource Loading Overlay
+
+struct ResourceLoadingOverlay: View {
+    
+    var message: String = "Please wait..."
+    
+    var body: some View {
+        ZStack {
+            Color.black.opacity(0.25)
+                .ignoresSafeArea()
+            
+            VStack(spacing: 12) {
+                ProgressView()
+                
+                Text(message)
+                    .font(.body)
+                    .foregroundStyle(.primary)
+            }
+            .padding(.horizontal, 28)
+            .padding(.vertical, 22)
+            .background(.regularMaterial)
+            .clipShape(RoundedRectangle(cornerRadius: 16))
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .ignoresSafeArea()
+        .transition(.opacity)
+        .zIndex(100)
+    }
+}
+
 
 // MARK: - SDK, Toolchain & ResourceDir Import
 
@@ -1221,11 +1261,49 @@ struct SDKToolchainImportView: View {
     @State private var pickingToolchain = false
     @State private var pickingResourceDir = false
     @State private var pickingSDKFolder = false
+    @State private var isImportingToolchain = false
+    @State private var isImportingResourceDir = false
+    @State private var isImportingSDK = false
+    @State private var isExportingResourceDir = false
     
+    private var isPerformingResourceOperation: Bool {
+        isImportingToolchain ||
+        isImportingResourceDir ||
+        isImportingSDK ||
+        isExportingResourceDir
+    }
+    private func performResourceOperation(
+        _ operation: @escaping () async -> Void,
+        completion: @escaping () -> Void
+    ) {
+        let startTime = Date()
+        
+        Task { @MainActor in
+            // Allow SwiftUI to render the loading overlay.
+            await Task.yield()
+            
+            await operation()
+            
+            // Ensure a minimum display duration of 0.2 seconds.
+            let elapsed = Date().timeIntervalSince(startTime)
+            let remaining = 0.2 - elapsed
+            
+            if remaining > 0 {
+                try? await Task.sleep(
+                    nanoseconds: UInt64(
+                        remaining * 1_000_000_000
+                    )
+                )
+            }
+            
+            completion()
+        }
+    }
     var body: some View {
         NavigationStack {
             importList
                 .navigationTitle("Build Environment")
+                .navigationBarTitleDisplayMode(.inline)
                 .toolbar {
                     ToolbarItem(placement: .confirmationAction) {
                         Button("Done") {
@@ -1234,6 +1312,15 @@ struct SDKToolchainImportView: View {
                         .font(.system(size: 17))
                     }
                 }
+                .overlay {
+                    if isPerformingResourceOperation {
+                        ResourceLoadingOverlay()
+                    }
+                }
+                .animation(
+                    .easeInOut(duration: 0.15),
+                    value: isPerformingResourceOperation
+                )
                 .fileImporter(
                     isPresented: $pickingToolchain,
                     allowedContentTypes: [.folder],
@@ -1294,13 +1381,14 @@ struct SDKToolchainImportView: View {
                 )
                 .font(.system(size: 17))
             }
+            .disabled(isPerformingResourceOperation)
         } header: {
             Text("Toolchain")
         } footer: {
-    Text(
-        "Select any parent folder. All subfolders are scanned recursively for required Toolchain dylibs. Unrelated files are ignored."
-    )
-}
+            Text(
+                "Select any parent folder. All subfolders are scanned recursively for required Toolchain dylibs. Unrelated files are ignored."
+            )
+        }
     }
     
     // MARK: - ResourceDir
@@ -1339,13 +1427,14 @@ struct SDKToolchainImportView: View {
                 )
                 .font(.system(size: 17))
             }
+            .disabled(isPerformingResourceOperation)
         } header: {
             Text("ResourceDir")
         } footer: {
-    Text(
-        "Select any parent folder. All subfolders are scanned recursively for compiler headers and module maps. Required files are copied into the app workspace."
-    )
-}
+            Text(
+                "Select any parent folder. All subfolders are scanned recursively for compiler headers and module maps. Required files are copied into the app workspace."
+            )
+        }
     }
     
     // MARK: - iOS SDK
@@ -1385,6 +1474,7 @@ struct SDKToolchainImportView: View {
                 )
                 .font(.system(size: 17))
             }
+            .disabled(isPerformingResourceOperation)
         } header: {
             Text("iOS SDK")
         } footer: {
@@ -1399,12 +1489,21 @@ struct SDKToolchainImportView: View {
     private func handleToolchainImport(
         _ result: Result<[URL], Error>
     ) {
-        guard case .success(let urls) = result,
-              let url = urls.first else {
-            return
+        switch result {
+        case .success(let urls):
+            guard let url = urls.first else { return }
+            
+            isImportingToolchain = true
+            
+            performResourceOperation({
+                _ = await core.importToolchainDirectory(from: url)
+            }, completion: {
+                isImportingToolchain = false
+            })
+            
+        case .failure(let error):
+            core.lastError = error.localizedDescription
         }
-        
-        core.importToolchainDirectory(from: url)
     }
     
     // MARK: - ResourceDir Import
@@ -1412,12 +1511,21 @@ struct SDKToolchainImportView: View {
     private func handleResourceDirImport(
         _ result: Result<[URL], Error>
     ) {
-        guard case .success(let urls) = result,
-              let url = urls.first else {
-            return
+        switch result {
+        case .success(let urls):
+            guard let url = urls.first else { return }
+            
+            isImportingResourceDir = true
+            
+            performResourceOperation({
+                await core.importResourceDirectory(from: url)
+            }, completion: {
+                isImportingResourceDir = false
+            })
+            
+        case .failure(let error):
+            core.lastError = error.localizedDescription
         }
-        
-        core.importResourceDirectory(from: url)
     }
     
     // MARK: - SDK Import
@@ -1425,14 +1533,60 @@ struct SDKToolchainImportView: View {
     private func handleSDKImport(
         _ result: Result<[URL], Error>
     ) {
-        guard case .success(let urls) = result,
-              let url = urls.first else {
-            return
+        switch result {
+        case .success(let urls):
+            guard let url = urls.first else { return }
+            
+            isImportingSDK = true
+            
+            performResourceOperation({
+                await core.importSDKDirectory(from: url)
+            }, completion: {
+                isImportingSDK = false
+            })
+            
+        case .failure(let error):
+            core.lastError = error.localizedDescription
         }
-        
-        core.importSDKDirectory(from: url)
     }
 }
 
-
-
+struct CodeEditorView: View {
+    @Binding var text: String
+    @Binding var isFocused: Bool
+    
+    private let editorWidth: CGFloat = 2000
+    
+    private let editorFont = Font.system(
+        size: 17,
+        weight: .regular,
+        design: .monospaced
+    )
+    
+    @FocusState private var editorFocused: Bool
+    
+    var body: some View {
+        GeometryReader { geometry in
+            ScrollView([.horizontal, .vertical]) {
+                TextEditor(text: $text)
+                    .font(editorFont)
+                    .scrollContentBackground(.hidden)
+                    .focused($editorFocused)
+                    .frame(
+                        width: editorWidth,
+                        height: max(geometry.size.height, 600),
+                        alignment: .topLeading
+                    )
+                    .background(Color.clear)
+            }
+            .scrollIndicators(.visible)
+            .background(Color(uiColor: .systemBackground))
+        }
+        .onChange(of: editorFocused) { _, newValue in
+            isFocused = newValue
+        }
+        .onChange(of: isFocused) { _, newValue in
+            editorFocused = newValue
+        }
+    }
+}

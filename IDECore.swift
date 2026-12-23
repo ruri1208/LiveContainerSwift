@@ -6,7 +6,7 @@ import UIKit
 
 // MARK: - ZIP Archive Writer
 
- enum ProjectZIPArchive {
+enum ProjectZIPArchive {
     
     static func readUInt16(_ data: Data, _ offset: Int) -> UInt16? {
         guard offset >= 0, offset <= data.count - 2 else { return nil }
@@ -443,7 +443,7 @@ public struct IDEFile: Identifiable, Codable, Hashable {
     }
 }
 
-public struct ToolchainManifest: Codable, Equatable {
+public struct ToolchainManifest: Codable, Equatable, Sendable {
     
     // Paths are relative to IDECore.workspaceRoot.
     // Legacy absolute paths are still supported during migration.
@@ -472,4 +472,376 @@ public struct ToolchainManifest: Codable, Equatable {
         self.updatedAt = updatedAt
     }
 }
+// MARK: - IDE Background Import Worker
 
+enum IDEImportWorker {
+    
+    private static let fm = FileManager.default
+    
+    // MARK: - Background Execution
+    
+    static func run<T: Sendable>(
+        _ operation: @escaping @Sendable () throws -> T
+    ) async throws -> T {
+        
+        try await Task.detached(
+            priority: .userInitiated,
+            operation: operation
+        ).value
+    }
+    
+    // MARK: - Errors
+    
+    static func toolchainError(
+        _ message: String,
+        code: Int
+    ) -> NSError {
+        
+        NSError(
+            domain: "IDECore.Toolchain",
+            code: code,
+            userInfo: [
+                NSLocalizedDescriptionKey: message
+            ]
+        )
+    }
+    
+    // MARK: - File Validation
+    
+    static func isDirectory(_ url: URL) -> Bool {
+        
+        guard let values = try? url.resourceValues(
+            forKeys: [.isDirectoryKey]
+        ) else {
+            return false
+        }
+        
+        return values.isDirectory == true
+    }
+    
+    static func isSymbolicLink(_ url: URL) -> Bool {
+        
+        guard let values = try? url.resourceValues(
+            forKeys: [.isSymbolicLinkKey]
+        ) else {
+            return false
+        }
+        
+        return values.isSymbolicLink == true
+    }
+    
+    // MARK: - Workspace Paths
+    
+    static func workspaceRelativePath(
+        for url: URL,
+        workspaceRoot: URL
+    ) throws -> String {
+        
+        let rootPath = workspaceRoot.standardizedFileURL.path
+        let targetPath = url.standardizedFileURL.path
+        
+        guard targetPath.hasPrefix(rootPath + "/") else {
+            throw toolchainError(
+                "The selected path is outside the IDE workspace.",
+                code: 270
+            )
+        }
+        
+        return String(
+            targetPath.dropFirst(rootPath.count + 1)
+        )
+    }
+    
+    // MARK: - Toolchain Validation
+    
+    static func validateToolchainDirectory(
+        _ directory: URL
+    ) throws -> [URL] {
+        
+        let requiredFiles: Set<String> = [
+            "libToolchainKit.dylib",
+            "libclang_rt.ios_dynamic.dylib"
+        ]
+        
+        guard isDirectory(directory) else {
+            throw toolchainError(
+                "The selected location is not a directory.",
+                code: 200
+            )
+        }
+        
+        guard let enumerator = fm.enumerator(
+            at: directory,
+            includingPropertiesForKeys: [
+                .isDirectoryKey,
+                .isRegularFileKey,
+                .isSymbolicLinkKey
+            ],
+            options: []
+        ) else {
+            throw toolchainError(
+                "Unable to recursively scan the selected directory.",
+                code: 201
+            )
+        }
+        
+        var dylibs: [URL] = []
+        var foundRequiredFiles = Set<String>()
+        
+        while let item = enumerator.nextObject() as? URL {
+            
+            if isSymbolicLink(item) {
+                enumerator.skipDescendants()
+                continue
+            }
+            
+            if isDirectory(item) {
+                continue
+            }
+            
+            guard item.pathExtension.lowercased() == "dylib" else {
+                continue
+            }
+            
+            let values = try item.resourceValues(
+                forKeys: [.isRegularFileKey]
+            )
+            
+            guard values.isRegularFile == true else {
+                continue
+            }
+            
+            dylibs.append(item)
+            
+            if requiredFiles.contains(item.lastPathComponent) {
+                foundRequiredFiles.insert(item.lastPathComponent)
+            }
+        }
+        
+        for name in requiredFiles.sorted() {
+            guard foundRequiredFiles.contains(name) else {
+                throw toolchainError(
+                    "Required Toolchain library was not found: \(name)",
+                    code: 202
+                )
+            }
+        }
+        
+        guard !dylibs.isEmpty else {
+            throw toolchainError(
+                "No Toolchain dylibs were found in the selected directory or its subdirectories.",
+                code: 203
+            )
+        }
+        
+        return dylibs.sorted {
+            $0.standardizedFileURL.path <
+                $1.standardizedFileURL.path
+        }
+    }
+    
+    static func orderedToolchainDylibs(
+        _ urls: [URL]
+    ) -> [URL] {
+        
+        urls.sorted { lhs, rhs in
+            
+            func priority(_ url: URL) -> Int {
+                
+                let name = url.lastPathComponent
+                
+                if name == "libclang_rt.ios_dynamic.dylib" {
+                    return 0
+                }
+                
+                if name == "libToolchainKit.dylib" {
+                    return 2
+                }
+                
+                return 1
+            }
+            
+            return priority(lhs) < priority(rhs)
+        }
+    }
+    
+    // MARK: - ResourceDir Copy
+    
+    static func collectResourceHeaders(
+        from sourceURL: URL,
+        to destinationURL: URL
+    ) throws -> Int {
+        
+        guard isDirectory(sourceURL) else {
+            throw toolchainError(
+                "The selected ResourceDir is not a directory.",
+                code: 250
+            )
+        }
+        
+        let sourceRoot = sourceURL.standardizedFileURL
+        let sourcePath = sourceRoot.path
+        
+        guard let enumerator = fm.enumerator(
+            at: sourceRoot,
+            includingPropertiesForKeys: [
+                .isDirectoryKey,
+                .isRegularFileKey,
+                .isSymbolicLinkKey
+            ],
+            options: []
+        ) else {
+            throw toolchainError(
+                "Unable to scan the selected ResourceDir.",
+                code: 251
+            )
+        }
+        
+        var fileCount = 0
+        
+        while let item = enumerator.nextObject() as? URL {
+            
+            let values = try item.resourceValues(
+                forKeys: [
+                    .isDirectoryKey,
+                    .isRegularFileKey,
+                    .isSymbolicLinkKey
+                ]
+            )
+            
+            guard values.isSymbolicLink != true else {
+                enumerator.skipDescendants()
+                
+                throw toolchainError(
+                    "Symbolic links are not supported in ResourceDir: \(item.lastPathComponent)",
+                    code: 252
+                )
+            }
+            
+            let itemPath = item.standardizedFileURL.path
+            
+            guard itemPath.hasPrefix(sourcePath + "/") else {
+                throw toolchainError(
+                    "ResourceDir contains an invalid file path.",
+                    code: 253
+                )
+            }
+            
+            guard values.isDirectory == true
+                    || values.isRegularFile == true else {
+                throw toolchainError(
+                    "Unsupported file type in ResourceDir: \(item.lastPathComponent)",
+                    code: 254
+                )
+            }
+            
+            if values.isRegularFile == true {
+                fileCount += 1
+            }
+        }
+        
+        guard fileCount > 0 else {
+            throw toolchainError(
+                "ResourceDir contains no files.",
+                code: 255
+            )
+        }
+        
+        try fm.createDirectory(
+            at: destinationURL,
+            withIntermediateDirectories: true
+        )
+        
+        let topLevelItems = try fm.contentsOfDirectory(
+            at: sourceRoot,
+            includingPropertiesForKeys: nil,
+            options: []
+        )
+        
+        for item in topLevelItems {
+            
+            let destination = destinationURL
+                .appendingPathComponent(item.lastPathComponent)
+            
+            try fm.copyItem(
+                at: item,
+                to: destination
+            )
+        }
+        
+        return fileCount
+    }
+}
+enum IDEImportToolchainOutcome: Sendable {
+    case success(relativePath: String)
+    case failure(message: String)
+    case rollbackFailure(message: String)
+}
+enum IDESDKImportOutcome: Sendable {
+    case success(relativePath: String)
+    case failure(message: String)
+    case rollbackFailure(message: String)
+}
+enum IDEResourceImportOutcome: Sendable {
+    case success(relativePath: String)
+    case failure(message: String)
+    case rollbackFailure(message: String)
+}
+// MARK: - Import Result
+
+enum IDEImportWorkerResult: Sendable{
+    case success(relativePath: String)
+    case failure(String)
+    
+    var isSuccess: Bool {
+        if case .success = self {
+            return true
+        }
+        return false
+    }
+    
+    var relativePath: String? {
+        guard case .success(let path) = self else {
+            return nil
+        }
+        return path
+    }
+    
+    var errorMessage: String? {
+        guard case .failure(let message) = self else {
+            return nil
+        }
+        return message
+    }
+}
+
+// MARK: - Import Errors
+
+private enum IDEImportError: LocalizedError {
+    case invalidDirectory
+    case invalidRelativePath
+    case noToolchainDylibs
+    case invalidSDK
+    case invalidResourceDirectory
+    case symbolicLinkNotSupported
+    case replacementFailed
+    
+    var errorDescription: String? {
+        switch self {
+        case .invalidDirectory:
+            return "The selected folder is invalid."
+        case .invalidRelativePath:
+            return "The selected folder contains an invalid relative path."
+        case .noToolchainDylibs:
+            return "No Toolchain dylib files were found."
+        case .invalidSDK:
+            return "The selected folder is not a valid iOS SDK."
+        case .invalidResourceDirectory:
+            return "The selected folder is not a valid ResourceDir."
+        case .symbolicLinkNotSupported:
+            return "Symbolic links are not supported in imported resources."
+        case .replacementFailed:
+            return "The imported resources could not replace the existing directory."
+        }
+    }
+}
