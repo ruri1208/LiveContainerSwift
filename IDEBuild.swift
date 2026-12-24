@@ -112,7 +112,8 @@ struct BuildInput: Sendable {
 
 // MARK: - Pure Swift ZIP32 Writer
 
- struct ZIPArchiveWriter {
+ 
+struct ZIPArchiveWriter {
     
     private struct Entry {
         let path: String
@@ -120,10 +121,74 @@ struct BuildInput: Sendable {
         let crc32: UInt32
         let localHeaderOffset: UInt32
         let unixMode: UInt16
+        let isDirectory: Bool
     }
     
     private var buffer = Data()
     private var entries: [Entry] = []
+    private var entryPaths = Set<String>()
+    
+    private(set) var error: String?
+    
+    mutating func addDirectory(
+        archivePath: String
+    ) {
+        let normalizedPath = normalizePath(archivePath)
+        
+        guard !normalizedPath.isEmpty else {
+            error = "Invalid ZIP directory path."
+            return
+        }
+        
+        let directoryPath = normalizedPath.hasSuffix("/")
+        ? normalizedPath
+        : normalizedPath + "/"
+        
+        guard !entryPaths.contains(directoryPath) else {
+            return
+        }
+        
+        guard buffer.count <= Int(UInt32.max) else {
+            error = "ZIP32 archive size limit exceeded."
+            return
+        }
+        
+        let pathBytes = Data(directoryPath.utf8)
+        
+        guard pathBytes.count <= Int(UInt16.max) else {
+            error = "ZIP directory path is too long."
+            return
+        }
+        
+        let offset = UInt32(buffer.count)
+        
+        appendUInt32(0x04034b50)
+        appendUInt16(20)
+        appendUInt16(0x0800)
+        appendUInt16(0)
+        appendUInt16(0)
+        appendUInt16(0x0021)
+        appendUInt32(0)
+        appendUInt32(0)
+        appendUInt32(0)
+        appendUInt16(UInt16(pathBytes.count))
+        appendUInt16(0)
+        
+        buffer.append(pathBytes)
+        
+        entries.append(
+            Entry(
+                path: directoryPath,
+                dataSize: 0,
+                crc32: 0,
+                localHeaderOffset: offset,
+                unixMode: 0o755,
+                isDirectory: true
+            )
+        )
+        
+        entryPaths.insert(directoryPath)
+    }
     
     mutating func addFile(
         archivePath: String,
@@ -131,15 +196,35 @@ struct BuildInput: Sendable {
         unixMode: UInt16 = 0o644
     ) {
         
-        let normalizedPath = archivePath.replacingOccurrences(
-            of: "\\",
-            with: "/"
-        )
+        let normalizedPath = normalizePath(archivePath)
+        
+        guard !normalizedPath.isEmpty,
+              !normalizedPath.hasSuffix("/") else {
+            error = "Invalid ZIP file path."
+            return
+        }
+        
+        guard !entryPaths.contains(normalizedPath) else {
+            error = "Duplicate ZIP entry: \(normalizedPath)"
+            return
+        }
+        
+        guard data.count <= Int(UInt32.max),
+              buffer.count <= Int(UInt32.max) else {
+            error = "ZIP32 size limit exceeded."
+            return
+        }
         
         let pathBytes = Data(normalizedPath.utf8)
+        
+        guard pathBytes.count <= Int(UInt16.max) else {
+            error = "ZIP file path is too long."
+            return
+        }
+        
+        let dataSize = UInt32(data.count)
         let crc = Self.crc32(data)
         let offset = UInt32(buffer.count)
-        let dataSize = UInt32(data.count)
         
         appendUInt32(0x04034b50)
         appendUInt16(20)
@@ -162,24 +247,41 @@ struct BuildInput: Sendable {
                 dataSize: dataSize,
                 crc32: crc,
                 localHeaderOffset: offset,
-                unixMode: unixMode
+                unixMode: unixMode,
+                isDirectory: false
             )
         )
+        
+        entryPaths.insert(normalizedPath)
     }
     
     mutating func finalize() -> Data {
+        
+        guard error == nil else {
+            return Data()
+        }
+        
+        guard entries.count <= Int(UInt16.max),
+              buffer.count <= Int(UInt32.max) else {
+            error = "ZIP32 archive limit exceeded."
+            return Data()
+        }
         
         let centralStart = UInt32(buffer.count)
         
         for entry in entries {
             
             let pathBytes = Data(entry.path.utf8)
-            let externalAttr = UInt32(
-                S_IFREG | entry.unixMode
-            ) << 16
+            
+            let fileType: UInt32 = entry.isDirectory
+            ? UInt32(S_IFDIR)
+            : UInt32(S_IFREG)
+            
+            let externalAttr =
+            (fileType | UInt32(entry.unixMode)) << 16
             
             appendUInt32(0x02014b50)
-            appendUInt16(20)
+            appendUInt16(0x0314)
             appendUInt16(20)
             appendUInt16(0x0800)
             appendUInt16(0)
@@ -202,6 +304,12 @@ struct BuildInput: Sendable {
         let centralSize = UInt32(buffer.count) - centralStart
         let count = UInt16(entries.count)
         
+        guard buffer.count <= Int(UInt32.max),
+              centralSize <= UInt32.max else {
+            error = "ZIP32 central directory limit exceeded."
+            return Data()
+        }
+        
         appendUInt32(0x06054b50)
         appendUInt16(0)
         appendUInt16(0)
@@ -214,7 +322,22 @@ struct BuildInput: Sendable {
         return buffer
     }
     
-    private mutating func appendUInt16(_ value: UInt16) {
+    private func normalizePath(
+        _ path: String
+    ) -> String {
+        
+        path.replacingOccurrences(
+            of: "\\",
+            with: "/"
+        )
+        .trimmingCharacters(
+            in: CharacterSet(charactersIn: "/")
+        )
+    }
+    
+    private mutating func appendUInt16(
+        _ value: UInt16
+    ) {
         var littleEndian = value.littleEndian
         
         withUnsafeBytes(of: &littleEndian) {
@@ -222,7 +345,9 @@ struct BuildInput: Sendable {
         }
     }
     
-    private mutating func appendUInt32(_ value: UInt32) {
+    private mutating func appendUInt32(
+        _ value: UInt32
+    ) {
         var littleEndian = value.littleEndian
         
         withUnsafeBytes(of: &littleEndian) {
@@ -232,6 +357,7 @@ struct BuildInput: Sendable {
     
     private static let crcTable: [UInt32] = {
         (0..<256).map { index in
+            
             var value = UInt32(index)
             
             for _ in 0..<8 {
@@ -244,11 +370,14 @@ struct BuildInput: Sendable {
         }
     }()
     
-    private static func crc32(_ data: Data) -> UInt32 {
+    private static func crc32(
+        _ data: Data
+    ) -> UInt32 {
         
         var crc: UInt32 = 0xFFFFFFFF
         
         for byte in data {
+            
             let index = Int(
                 (crc ^ UInt32(byte)) & 0xFF
             )
@@ -259,6 +388,7 @@ struct BuildInput: Sendable {
         return crc ^ 0xFFFFFFFF
     }
 }
+
 
  // MARK: - Resource Header Discovery
 

@@ -127,13 +127,13 @@ public struct IDEView: View {
                 .toolbar {
                     rootToolbar
                 }
-                .sheet(isPresented: $showingNewProjectSheet) {
+                .fullScreenCover(isPresented: $showingNewProjectSheet) {
                     newProjectSheet
                 }
-                .sheet(isPresented: $showingSDKToolchainSheet) {
+                .fullScreenCover(isPresented: $showingSDKToolchainSheet) {
                     SDKToolchainImportView(core: core)
                 }
-                .sheet(item: $exportedArchive) { item in
+                .fullScreenCover(item: $exportedArchive) { item in
                     ProjectExportShareSheet(url: item.url)
                 }
                 .fileImporter(
@@ -447,6 +447,7 @@ private struct ProjectDetailView: View {
     
     @ObservedObject var core: IDECore
     @ObservedObject var build: IDEBuild
+   
     @State private var showingFileImporter = false
     @State private var showingNewFileSheet = false
     @State private var newFileName = ""
@@ -457,7 +458,8 @@ private struct ProjectDetailView: View {
     
     @State private var showingPhotoPicker = false
     @State private var showingBuildSheet = false
-    
+    @State private var showingTargetManager = false
+    @State private var isMultiTargetProject = false
     private var project: IDEProject? {
         core.projects.first {
             $0.id == projectID
@@ -472,13 +474,26 @@ private struct ProjectDetailView: View {
                 missingProjectView
             }
         }
-        .sheet(isPresented: $showingNewFileSheet) {
+        .fullScreenCover(isPresented: $showingNewFileSheet) {
             newFileSheet
         }
-        .sheet(isPresented: $showingBuildSheet) {
+        .fullScreenCover(isPresented: $showingBuildSheet) {
             BuildConsoleSheet(build: build)
         }
-        .sheet(isPresented: $showingPhotoPicker) {
+        .fullScreenCover(
+            isPresented: $showingTargetManager,
+            onDismiss: {
+                refreshTargetMode()
+            }
+        ) {
+            if let currentProject = project {
+                TargetManagementView(
+                    project: currentProject,
+                    core: core
+                )
+            }
+        }
+        .fullScreenCover(isPresented: $showingPhotoPicker) {
             UIKitPhotoPicker(
                 isPresented: $showingPhotoPicker
             ) { imageData in
@@ -512,7 +527,25 @@ private struct ProjectDetailView: View {
         }
         
     }
-    
+    private func refreshTargetMode() {
+        let targetsURL = core.projectDirectory(for: projectID)
+            .appendingPathComponent("Targets.json")
+        
+        guard
+            let data = try? Data(contentsOf: targetsURL),
+            let targets = try? JSONDecoder().decode(
+                [IDEBuildTarget].self,
+                from: data
+            )
+        else {
+            isMultiTargetProject = false
+            return
+        }
+        
+        isMultiTargetProject = targets.contains {
+            $0.kind == .extensions
+        }
+    }
     // MARK: - Main Content
     
     private func projectContent(
@@ -530,6 +563,9 @@ private struct ProjectDetailView: View {
         .toolbar {
             projectToolbar(currentProject)
         }
+        .onAppear {
+            refreshTargetMode()
+        }
     }
     
     private var missingProjectView: some View {
@@ -543,18 +579,33 @@ private struct ProjectDetailView: View {
         _ currentProject: IDEProject
     ) -> some View {
         Section("App Configuration") {
-            appIconPickerRow(currentProject)
-            
-            NavigationLink(value: ProjectRoute.infoPlist) {
+            Button {
+                showingTargetManager = true
+            } label: {
                 HStack {
-                    Image(systemName: "list.bullet.rectangle")
+                    Image(systemName: "square.stack.3d.up")
                         .font(.system(size: 17))
                     
-                    Text("Info.plist")
+                    Text("Build Targets")
                         .font(.system(size: 17))
                 }
             }
-            .font(.system(size: 17))
+            .buttonStyle(.plain)
+            appIconPickerRow(currentProject)
+            
+            if !isMultiTargetProject {
+                NavigationLink(value: ProjectRoute.infoPlist) {
+                    HStack {
+                        Image(systemName: "list.bullet.rectangle")
+                            .font(.system(size: 17))
+                        
+                        Text("Info.plist")
+                            .font(.system(size: 17))
+                    }
+                }
+                .font(.system(size: 17))
+            }
+            
         }
     }
     
@@ -1588,5 +1639,169 @@ struct CodeEditorView: View {
         .onChange(of: isFocused) { _, newValue in
             editorFocused = newValue
         }
+    }
+}
+
+// MARK: - Target Management
+
+ enum IDEExtensionTemplate: String, CaseIterable, Identifiable {
+    
+    case share
+    case widget
+    case liveActivity
+    case keyboard
+    case action
+    case notificationService
+    case notificationContent
+    case photoEditing
+    
+    var id: String { rawValue }
+    
+    var name: String {
+        switch self {
+        case .share: return "Share Extension"
+        case .widget: return "Widget Extension"
+        case .liveActivity: return "Live Activity Widget"
+        case .keyboard: return "Keyboard Extension"
+        case .action: return "Action Extension"
+        case .notificationService: return "Notification Service"
+        case .notificationContent: return "Notification Content"
+        case .photoEditing: return "Photo Editing Extension"
+        }
+    }
+    
+    var targetName: String {
+        switch self {
+        case .share: return "ShareExtension"
+        case .widget: return "WidgetExtension"
+        case .liveActivity: return "LiveActivityWidget"
+        case .keyboard: return "KeyboardExtension"
+        case .action: return "ActionExtension"
+        case .notificationService: return "NotificationService"
+        case .notificationContent: return "NotificationContent"
+        case .photoEditing: return "PhotoEditingExtension"
+        }
+    }
+    
+    var bundleSuffix: String {
+        switch self {
+        case .share: return "share"
+        case .widget: return "widget"
+        case .liveActivity: return "liveactivity"
+        case .keyboard: return "keyboard"
+        case .action: return "action"
+        case .notificationService: return "notificationservice"
+        case .notificationContent: return "notificationcontent"
+        case .photoEditing: return "photoediting"
+        }
+    }
+    
+    var icon: String {
+        switch self {
+        case .share: return "square.and.arrow.up"
+        case .widget: return "square.grid.2x2"
+        case .liveActivity: return "livephoto"
+        case .keyboard: return "keyboard"
+        case .action: return "bolt"
+        case .notificationService: return "bell.badge"
+        case .notificationContent: return "bell"
+        case .photoEditing: return "photo"
+        }
+    }
+    
+    var extensionPointIdentifier: String {
+        switch self {
+        case .share:
+            return "com.apple.share-services"
+        case .widget, .liveActivity:
+            return "com.apple.widgetkit-extension"
+        case .keyboard:
+            return "com.apple.keyboard-service"
+        case .action:
+            return "com.apple.ui-services"
+        case .notificationService:
+            return "com.apple.usernotifications.service"
+        case .notificationContent:
+            return "com.apple.usernotifications.content-extension"
+        case .photoEditing:
+            return "com.apple.photo-editing"
+        }
+    }
+    
+    var description: String {
+        switch self {
+        case .share:
+            return "Share content from other apps."
+        case .widget:
+            return "Display app content through WidgetKit."
+        case .liveActivity:
+            return "Create a WidgetKit target configured for Live Activities."
+        case .keyboard:
+            return "Provide a custom system keyboard."
+        case .action:
+            return "Perform actions on content from other apps."
+        case .notificationService:
+            return "Modify remote notification content before delivery."
+        case .notificationContent:
+            return "Provide a custom notification interface."
+        case .photoEditing:
+            return "Edit photos inside the Photos app."
+        }
+    }
+    
+    var requiresAdditionalImplementation: Bool {
+        switch self {
+        case .notificationService,
+                .notificationContent,
+                .photoEditing:
+            return true
+        default:
+            return false
+        }
+    }
+    
+    var infoPlist: String {
+        let additionalKeys: String
+        
+        switch self {
+        case .keyboard:
+            additionalKeys = """
+            
+                <key>NSExtensionAttributes</key>
+                <dict>
+                    <key>RequestsOpenAccess</key>
+                    <false/>
+                </dict>
+            """
+            
+        case .photoEditing:
+            additionalKeys = """
+            
+                <key>NSExtensionAttributes</key>
+                <dict>
+                    <key>PHSupportedMediaTypes</key>
+                    <array>
+                        <string>Image</string>
+                    </array>
+                </dict>
+            """
+            
+        default:
+            additionalKeys = ""
+        }
+        
+        return """
+        <?xml version="1.0" encoding="UTF-8"?>
+        <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+        <plist version="1.0">
+        <dict>
+            <key>NSExtension</key>
+            <dict>
+                <key>NSExtensionPointIdentifier</key>
+                <string>\(extensionPointIdentifier)</string>\(additionalKeys)
+            </dict>
+        </dict>
+        </plist>
+        """
     }
 }

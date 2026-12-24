@@ -102,7 +102,9 @@ public final class IDECore: ObservableObject {
             
             let reservedNames: Set<String> = [
                 "AppIcon.png",
-                "Info.plist"
+                "Info.plist",
+                "Targets.json",
+                "Files.json"
             ]
             
             projects = decoded.map { project in
@@ -391,240 +393,579 @@ public final class IDECore: ObservableObject {
     
     // MARK: - Project Import
     
-    public func importProject(
-        from sourceURL: URL
-    ) throws -> IDEProject {
+    public func importProject(from sourceURL: URL) throws -> IDEProject {
         
-        let accessing = sourceURL.startAccessingSecurityScopedResource()
-        
+        let didAccess = sourceURL.startAccessingSecurityScopedResource()
         defer {
-            if accessing {
+            if didAccess {
                 sourceURL.stopAccessingSecurityScopedResource()
             }
         }
         
+        func importError(_ message: String) -> NSError {
+            NSError(
+                domain: "IDECore.ProjectImport",
+                code: 1,
+                userInfo: [NSLocalizedDescriptionKey: message]
+            )
+        }
+        
+        func validateRelativePath(_ path: String) throws -> String {
+            
+            guard !path.isEmpty,
+                  !path.hasPrefix("/"),
+                  !path.contains("\\"),
+                  !path.contains("\0") else {
+                throw importError("Invalid file path: \(path)")
+            }
+            
+            let components = path.split(
+                separator: "/",
+                omittingEmptySubsequences: false
+            )
+            
+            guard !components.isEmpty,
+                  components.allSatisfy({
+                      !$0.isEmpty && $0 != "." && $0 != ".."
+                  }) else {
+                throw importError("Unsafe file path: \(path)")
+            }
+            
+            return components.joined(separator: "/")
+        }
+        
+        func isValidBundleIdentifier(_ value: String) -> Bool {
+            let pattern = #"^[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)+$"#
+            
+            return value.range(
+                of: pattern,
+                options: .regularExpression
+            ) != nil
+        }
+        
+        func validateTargets(
+            _ input: [IDEBuildTarget],
+            files: [IDEFile],
+            importedPaths: Set<String>,
+            fallbackInfoPlist: String
+        ) throws -> [IDEBuildTarget] {
+            
+            var result = input
+            
+            guard !result.isEmpty else {
+                throw importError("Targets.json is empty.")
+            }
+            
+            var targetIDs = Set<UUID>()
+            var bundleIDs = Set<String>()
+            
+            let applicationTargets = result.filter {
+                $0.kind == .application
+            }
+            
+            guard applicationTargets.count == 1 else {
+                throw importError(
+                    "The project must contain exactly one Main App Target."
+                )
+            }
+            
+            let fileMap = Dictionary(
+                uniqueKeysWithValues: files.map { ($0.id, $0) }
+            )
+            
+            for target in result {
+                
+                guard targetIDs.insert(target.id).inserted else {
+                    throw importError(
+                        "Duplicate Target ID: \(target.id.uuidString)"
+                    )
+                }
+                
+                guard !target.name.trimmingCharacters(
+                    in: .whitespacesAndNewlines
+                ).isEmpty else {
+                    throw importError("A Target has an empty name.")
+                }
+                
+                guard isValidBundleIdentifier(target.bundleIdentifier) else {
+                    throw importError(
+                        "Invalid Bundle Identifier: \(target.bundleIdentifier)"
+                    )
+                }
+                
+                guard bundleIDs.insert(target.bundleIdentifier).inserted else {
+                    throw importError(
+                        "Duplicate Bundle Identifier: \(target.bundleIdentifier)"
+                    )
+                }
+                
+                guard !target.sourceFileIDs.isEmpty else {
+                    throw importError(
+                        "\(target.name) has no source files."
+                    )
+                }
+                
+                guard Set(target.sourceFileIDs).count == target.sourceFileIDs.count else {
+                    throw importError(
+                        "\(target.name) contains duplicate source file IDs."
+                    )
+                }
+                
+                for fileID in target.sourceFileIDs {
+                    
+                    guard let file = fileMap[fileID] else {
+                        throw importError(
+                            "\(target.name) references a missing file ID: \(fileID)"
+                        )
+                    }
+                    
+                    guard file.relativePath.lowercased().hasSuffix(".swift") else {
+                        throw importError(
+                            "\(target.name) references a non-Swift source file: \(file.relativePath)"
+                        )
+                    }
+                }
+                
+                guard let plistData = target.infoPlistContent.data(using: .utf8),
+                      let plist = try? PropertyListSerialization.propertyList(
+                        from: plistData,
+                        options: [],
+                        format: nil
+                      ) as? [String: Any] else {
+                    throw importError(
+                        "\(target.name) contains an invalid Info.plist."
+                    )
+                }
+                
+                if target.kind == .extensions {
+                    
+                    guard let extensionDictionary =
+                            plist["NSExtension"] as? [String: Any],
+                          let extensionPoint =
+                            extensionDictionary["NSExtensionPointIdentifier"] as? String,
+                          !extensionPoint.isEmpty else {
+                        throw importError(
+                            "\(target.name) is missing NSExtensionPointIdentifier."
+                        )
+                    }
+                }
+                
+                for resource in target.resources {
+                    
+                    let sourcePath = try validateRelativePath(
+                        resource.sourceRelativePath
+                    )
+                    
+                    _ = try validateRelativePath(
+                        resource.destinationRelativePath
+                    )
+                    
+                    guard importedPaths.contains(sourcePath) else {
+                        throw importError(
+                            "\(target.name) references a missing resource: \(sourcePath)"
+                        )
+                    }
+                }
+            }
+            
+            if !result.contains(where: { $0.kind == .extensions }) {
+                
+                guard let appIndex = result.firstIndex(
+                    where: { $0.kind == .application }
+                ) else {
+                    throw importError("Missing Main App Target.")
+                }
+                
+                result[appIndex].sourceFileIDs = files
+                    .filter {
+                        $0.relativePath.lowercased().hasSuffix(".swift")
+                    }
+                    .map(\.id)
+                
+                if result[appIndex].infoPlistContent.isEmpty {
+                    result[appIndex].infoPlistContent = fallbackInfoPlist
+                }
+            }
+            
+            return result
+        }
+        
+        // MARK: Read ZIP
+        
         let archiveData = try Data(contentsOf: sourceURL)
+        
         let entries = try ProjectZIPArchive.extract(data: archiveData)
         
         guard !entries.isEmpty else {
-            throw NSError(
-                domain: "IDECore",
-                code: 110,
-                userInfo: [
-                    NSLocalizedDescriptionKey:
-                        "The ZIP archive is empty."
-                ]
-            )
+            throw importError("The ZIP archive is empty.")
         }
         
-        let paths = entries.map(\.name)
+        // MARK: Validate Archive Paths
         
-        let rootNames = Set(
-            paths.compactMap { path -> String? in
-                let components = path.split(separator: "/")
-                
-                guard components.count >= 2 else {
-                    return nil
-                }
-                
-                return String(components[0])
-            }
-        )
-        
-        guard rootNames.count == 1,
-              let projectName = rootNames.first,
-              !projectName.isEmpty else {
-            throw NSError(
-                domain: "IDECore",
-                code: 111,
-                userInfo: [
-                    NSLocalizedDescriptionKey:
-                        "Invalid project archive structure."
-                ]
-            )
-        }
-        
-        var importedFiles: [(path: String, data: Data)] = []
-        var importedInfoPlist: String?
-        var importedAppIcon: Data?
-        
-        var seenPaths = Set<String>()
+        var rootNames = Set<String>()
+        var importedDataByPath: [String: Data] = [:]
         
         for entry in entries {
             
-            let components = entry.name.split(separator: "/")
+            let path = try validateRelativePath(entry.name)
+            let components = path.split(separator: "/")
             
-            guard components.count >= 2,
-                  String(components[0]) == projectName,
-                  !entry.name.hasPrefix("/"),
-                  !components.contains(".."),
-                  !components.contains("."),
-                  !entry.name.contains("\\"),
-                  seenPaths.insert(entry.name).inserted else {
-                throw NSError(
-                    domain: "IDECore",
-                    code: 112,
-                    userInfo: [
-                        NSLocalizedDescriptionKey:
-                            "Invalid or duplicated project file path."
-                    ]
+            guard components.count >= 2 else {
+                throw importError(
+                    "Invalid project archive structure: \(entry.name)"
                 )
             }
+            
+            rootNames.insert(String(components[0]))
             
             let relativePath = components
                 .dropFirst()
-                .map(String.init)
                 .joined(separator: "/")
             
             guard !relativePath.isEmpty else {
-                throw NSError(
-                    domain: "IDECore",
-                    code: 113,
-                    userInfo: [
-                        NSLocalizedDescriptionKey:
-                            "Invalid project file name."
-                    ]
+                throw importError("Invalid archive entry: \(entry.name)")
+            }
+            
+            guard importedDataByPath[relativePath] == nil else {
+                throw importError(
+                    "Duplicate archive path: \(relativePath)"
                 )
             }
             
-            if relativePath == "Info.plist" {
-                
-                guard let content = String(
-                    data: entry.data,
-                    encoding: .utf8
-                ) else {
-                    throw NSError(
-                        domain: "IDECore",
-                        code: 114,
-                        userInfo: [
-                            NSLocalizedDescriptionKey:
-                                "Invalid Info.plist encoding."
-                        ]
-                    )
-                }
-                
-                importedInfoPlist = content
-                
-            } else if relativePath == "AppIcon.png" {
-                
-                guard UIImage(data: entry.data) != nil else {
-                    throw NSError(
-                        domain: "IDECore",
-                        code: 115,
-                        userInfo: [
-                            NSLocalizedDescriptionKey:
-                                "Invalid AppIcon.png."
-                        ]
-                    )
-                }
-                
-                importedAppIcon = entry.data
-                
-            } else {
-                
-                importedFiles.append((
-                    path: relativePath,
-                    data: entry.data
-                ))
-            }
+            importedDataByPath[relativePath] = entry.data
         }
         
-        guard let infoPlist = importedInfoPlist else {
-            throw NSError(
-                domain: "IDECore",
-                code: 116,
-                userInfo: [
-                    NSLocalizedDescriptionKey:
-                        "This ZIP is not a valid exported project. Info.plist is missing."
-                ]
+        guard rootNames.count == 1,
+              let rootName = rootNames.first else {
+            throw importError(
+                "The archive must contain exactly one project root folder."
             )
         }
         
-        guard let createdProject = createProject(name: projectName) else {
-            throw NSError(
-                domain: "IDECore",
-                code: 117,
-                userInfo: [
-                    NSLocalizedDescriptionKey:
-                        lastError ?? "Failed to create imported project."
-                ]
+        guard let infoPlistData = importedDataByPath["Info.plist"],
+              let infoPlist = String(
+                data: infoPlistData,
+                encoding: .utf8
+              ) else {
+            throw importError("The project is missing a valid Info.plist.")
+        }
+        
+        // MARK: Read Project Bundle Identifier
+        
+        var importedBundleIdentifier: String?
+        
+        if let plist = try? PropertyListSerialization.propertyList(
+            from: infoPlistData,
+            options: [],
+            format: nil
+        ) as? [String: Any] {
+            importedBundleIdentifier =
+            plist["CFBundleIdentifier"] as? String
+        }
+        
+        // MARK: Collect Ordinary Files
+        
+        let reservedPaths: Set<String> = [
+            "Info.plist",
+            "AppIcon.png",
+            "Targets.json",
+            "Files.json"
+        ]
+        
+        var ordinaryPaths = Set<String>()
+        
+        for path in importedDataByPath.keys {
+            
+            if reservedPaths.contains(path) {
+                continue
+            }
+            
+            if path == "Targets.json"
+                || path == "Files.json"
+                || path == "Info.plist"
+                || path == "AppIcon.png" {
+                continue
+            }
+            
+            ordinaryPaths.insert(path)
+        }
+        
+        let lowercasedPaths = ordinaryPaths.map {
+            $0.lowercased()
+        }
+        
+        guard Set(lowercasedPaths).count == lowercasedPaths.count else {
+            throw importError(
+                "The archive contains paths that differ only by letter case."
+            )
+        }
+        
+        // MARK: Restore Files.json
+        
+        var restoredFiles: [IDEFile] = []
+        
+        if let filesData = importedDataByPath["Files.json"] {
+            
+            let metadataFiles: [IDEFile]
+            
+            do {
+                metadataFiles = try JSONDecoder().decode(
+                    [IDEFile].self,
+                    from: filesData
+                )
+            } catch {
+                throw importError(
+                    "Files.json cannot be decoded: \(error.localizedDescription)"
+                )
+            }
+            
+            var ids = Set<UUID>()
+            var paths = Set<String>()
+            
+            for file in metadataFiles {
+                
+                let path = try validateRelativePath(file.relativePath)
+                
+                guard !reservedPaths.contains(path) else {
+                    throw importError(
+                        "Files.json contains a reserved path: \(path)"
+                    )
+                }
+                
+                guard ids.insert(file.id).inserted else {
+                    throw importError(
+                        "Files.json contains duplicate file IDs."
+                    )
+                }
+                
+                guard paths.insert(path).inserted else {
+                    throw importError(
+                        "Files.json contains duplicate paths: \(path)"
+                    )
+                }
+                
+                guard ordinaryPaths.contains(path) else {
+                    throw importError(
+                        "Files.json references a missing archive file: \(path)"
+                    )
+                }
+                
+                restoredFiles.append(
+                    IDEFile(
+                        id: file.id,
+                        name: file.name,
+                        relativePath: path,
+                        updatedAt: file.updatedAt
+                    )
+                )
+            }
+            
+            guard paths == ordinaryPaths else {
+                throw importError(
+                    "Files.json does not match the files contained in the archive."
+                )
+            }
+            
+        } else {
+            
+            if importedDataByPath["Targets.json"] != nil {
+                throw importError(
+                    "This archive contains Targets.json but is missing Files.json. Source file IDs cannot be restored safely."
+                )
+            }
+            
+            for path in ordinaryPaths.sorted() {
+                
+                restoredFiles.append(
+                    IDEFile(
+                        name: URL(fileURLWithPath: path).lastPathComponent,
+                        relativePath: path
+                    )
+                )
+            }
+        }
+        
+        // MARK: Read Targets.json
+        
+        var restoredTargets: [IDEBuildTarget] = []
+        
+        if let targetsData = importedDataByPath["Targets.json"] {
+            
+            do {
+                restoredTargets = try JSONDecoder().decode(
+                    [IDEBuildTarget].self,
+                    from: targetsData
+                )
+            } catch {
+                throw importError(
+                    "Targets.json cannot be decoded: \(error.localizedDescription)"
+                )
+            }
+            
+        } else {
+            
+            let swiftFileIDs = restoredFiles
+                .filter {
+                    $0.relativePath.lowercased().hasSuffix(".swift")
+                }
+                .map(\.id)
+            
+            let bundleIdentifier = importedBundleIdentifier
+                .flatMap {
+                    isValidBundleIdentifier($0) ? $0 : nil
+                }
+            ?? "com.imported.project"
+            
+            let singleTarget = IDEBuildTarget(
+                name: "App",
+                kind: .application,
+                bundleIdentifier: bundleIdentifier,
+                sourceFileIDs: swiftFileIDs,
+                infoPlistContent: infoPlist,
+                resources: [],
+                entrySymbol: "_main"
+            )
+            
+            restoredTargets = [singleTarget]
+        }
+        
+        // MARK: Validate Targets
+        
+        let validatedTargets = try validateTargets(
+            restoredTargets,
+            files: restoredFiles,
+            importedPaths: Set(importedDataByPath.keys),
+            fallbackInfoPlist: infoPlist
+        )
+        
+        // MARK: Create Project
+        
+        guard let createdProject = createProject(name: rootName) else {
+            throw importError(
+                lastError ?? "Unable to create imported project."
             )
         }
         
         do {
             
-            let projectDir = projectDirectory(for: createdProject.id)
+            let projectURL = projectDirectory(for: createdProject.id)
             
-            try fm.removeItem(at: projectDir)
+            if fm.fileExists(atPath: projectURL.path) {
+                try fm.removeItem(at: projectURL)
+            }
             
             try fm.createDirectory(
-                at: projectDir,
+                at: projectURL,
                 withIntermediateDirectories: true
             )
             
-            var restoredFiles: [IDEFile] = []
+            // MARK: Restore Ordinary Files
             
-            for importedFile in importedFiles {
+            for file in restoredFiles {
                 
-                let destinationURL = projectDir
-                    .appendingPathComponent(importedFile.path)
+                guard let data = importedDataByPath[file.relativePath] else {
+                    throw importError(
+                        "Missing file data: \(file.relativePath)"
+                    )
+                }
+                
+                let destinationURL = projectURL
+                    .appendingPathComponent(file.relativePath)
+                    .standardizedFileURL
+                
+                let projectRootPath = projectURL.standardizedFileURL.path
+                
+                guard destinationURL.path.hasPrefix(projectRootPath + "/") else {
+                    throw importError(
+                        "File path escapes the project directory: \(file.relativePath)"
+                    )
+                }
                 
                 try fm.createDirectory(
                     at: destinationURL.deletingLastPathComponent(),
                     withIntermediateDirectories: true
                 )
                 
-                try importedFile.data.write(
+                try data.write(
                     to: destinationURL,
                     options: .atomic
                 )
-                
-                restoredFiles.append(
-                    IDEFile(
-                        name: destinationURL.lastPathComponent,
-                        relativePath: importedFile.path
-                    )
-                )
             }
             
-            try infoPlist.data(using: .utf8)?.write(
-                to: infoPlistURL(for: createdProject.id),
+            // MARK: Restore Info.plist
+            
+            try infoPlistData.write(
+                to: projectURL.appendingPathComponent("Info.plist"),
                 options: .atomic
             )
             
-            if let iconData = importedAppIcon {
+            // MARK: Restore App Icon
+            
+            if let iconData = importedDataByPath["AppIcon.png"] {
+                
+                guard !iconData.isEmpty else {
+                    throw importError("AppIcon.png is empty.")
+                }
+                
                 try iconData.write(
-                    to: appIconURL(for: createdProject.id),
+                    to: projectURL.appendingPathComponent("AppIcon.png"),
                     options: .atomic
                 )
             }
             
-            guard let index = projects.firstIndex(
-                where: { $0.id == createdProject.id }
-            ) else {
-                throw NSError(
-                    domain: "IDECore",
-                    code: 118,
-                    userInfo: [
-                        NSLocalizedDescriptionKey:
-                            "Imported project metadata could not be updated."
-                    ]
-                )
+            // MARK: Restore Files.json
+            
+            let filesJSON = try JSONEncoder().encode(restoredFiles)
+            
+            try filesJSON.write(
+                to: projectURL.appendingPathComponent("Files.json"),
+                options: .atomic
+            )
+            
+            // MARK: Restore Targets.json
+            
+            let targetsJSON = try JSONEncoder().encode(validatedTargets)
+            
+            try targetsJSON.write(
+                to: projectURL.appendingPathComponent("Targets.json"),
+                options: .atomic
+            )
+            
+            // MARK: Update Project Metadata
+            
+            var updatedProject = createdProject
+            
+            updatedProject.files = restoredFiles
+            updatedProject.infoPlistContent = infoPlist
+            
+            if let importedBundleIdentifier,
+               isValidBundleIdentifier(importedBundleIdentifier) {
+                updatedProject.bundleIdentifier = importedBundleIdentifier
             }
             
-            projects[index].files = restoredFiles
-            projects[index].infoPlistContent = infoPlist
+            if importedDataByPath["AppIcon.png"] != nil {
+                updatedProject.appIconRelativePath = "AppIcon.png"
+            } else {
+                updatedProject.appIconRelativePath = nil
+            }
             
-            projects[index].appIconRelativePath =
-            importedAppIcon == nil ? nil : "AppIcon.png"
+            if let index = projects.firstIndex(
+                where: { $0.id == createdProject.id }
+            ) {
+                projects[index] = updatedProject
+            }
             
             saveProjects()
             
-            return projects[index]
+            lastError = nil
+            
+            return updatedProject
             
         } catch {
             
+            
             deleteProject(projectID: createdProject.id)
+            
             throw error
         }
     }
@@ -653,77 +994,13 @@ public final class IDECore: ObservableObject {
                 withIntermediateDirectories: true
             )
             
-            let mainFile = IDEFile(
-                name: "main.swift",
-                relativePath: "main.swift"
-            )
-            
-            let mainContent = """
-            import SwiftUI
-            
-            @main
-            struct AppEntry: App {
-                var body: some Scene {
-                    WindowGroup {
-                        ContentView()
-                    }
-                }
-            }
-            """
-            
-            try Data(mainContent.utf8).write(
-                to: fileURL(for: project.id, file: mainFile),
-                options: .atomic
-            )
-            
-            let contentViewFile = IDEFile(
-                name: "ContentView.swift",
-                relativePath: "ContentView.swift"
-            )
-            
-            let contentViewContent = """
-            import SwiftUI
-            
-            struct ContentView: View {
-                var body: some View {
-                    VStack(spacing: 12) {
-                        Image(systemName: "globe")
-                            .font(.system(size: 48))
-                            .foregroundStyle(.tint)
-            
-                        Text("Hello, World!")
-                            .font(.largeTitle)
-                            .fontWeight(.bold)
-            
-                        Text("Welcome to \\(trimmed)")
-                            .font(.subheadline)
-                            .foregroundStyle(.secondary)
-                    }
-                    .padding()
-                }
-            }
-            
-            #Preview {
-                ContentView()
-            }
-            """
-            
-            try Data(contentViewContent.utf8).write(
-                to: fileURL(for: project.id, file: contentViewFile),
-                options: .atomic
-            )
-            
             try Data(project.infoPlistContent.utf8).write(
                 to: infoPlistURL(for: project.id),
                 options: .atomic
             )
             
             var mutableProject = project
-            
-            mutableProject.files = [
-                mainFile,
-                contentViewFile
-            ]
+            mutableProject.files = []
             
             projects.insert(mutableProject, at: 0)
             saveProjects()
@@ -740,6 +1017,7 @@ public final class IDECore: ObservableObject {
             return nil
         }
     }
+
     func updateBundleIdentifier(
         for projectID: UUID,
         bundleIdentifier: String
@@ -801,77 +1079,488 @@ public final class IDECore: ObservableObject {
     
     // MARK: - Project Export
     
-    public func exportProject(
-        _ project: IDEProject
-    ) throws -> URL {
+    public func exportProject(_ project: IDEProject) throws -> URL {
         
-        let rootName = project.name
-            .replacingOccurrences(of: "/", with: "_")
-            .replacingOccurrences(of: "\\", with: "_")
+        func exportError(_ message: String) -> NSError {
+            NSError(
+                domain: "IDECore.ProjectExport",
+                code: 1,
+                userInfo: [NSLocalizedDescriptionKey: message]
+            )
+        }
         
-        var entries: [(name: String, data: Data)] = []
-        
-        for file in project.files {
+        func validateRelativePath(_ path: String) throws -> String {
             
-            let relativePath = file.relativePath
-                .replacingOccurrences(of: "\\", with: "/")
+            guard !path.isEmpty,
+                  !path.hasPrefix("/"),
+                  !path.contains("\\"),
+                  !path.contains("\0") else {
+                throw exportError("Invalid file path: \(path)")
+            }
             
-            guard !relativePath.hasPrefix("/"),
-                  !relativePath.split(separator: "/").contains("..") else {
-                throw NSError(
-                    domain: "IDECore",
-                    code: 100,
-                    userInfo: [
-                        NSLocalizedDescriptionKey:
-                            "Invalid project file path: \(file.relativePath)"
-                    ]
+            let components = path.split(
+                separator: "/",
+                omittingEmptySubsequences: false
+            )
+            
+            guard !components.isEmpty,
+                  components.allSatisfy({
+                      !$0.isEmpty && $0 != "." && $0 != ".."
+                  }) else {
+                throw exportError("Unsafe file path: \(path)")
+            }
+            
+            return components.joined(separator: "/")
+        }
+        
+        func isValidBundleIdentifier(_ value: String) -> Bool {
+            
+            let pattern = #"^[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)+$"#
+            
+            return value.range(
+                of: pattern,
+                options: .regularExpression
+            ) != nil
+        }
+        
+        // MARK: Project Directory
+        
+        let projectURL = projectDirectory(for: project.id)
+        
+        guard fm.fileExists(atPath: projectURL.path) else {
+            throw exportError("Project directory does not exist.")
+        }
+        
+        // MARK: Root Name
+        
+        let rawRootName = project.name
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        
+        let rootName = rawRootName
+            .filter {
+                $0.isLetter || $0.isNumber || $0 == "_" || $0 == "-"
+            }
+        
+        guard !rootName.isEmpty else {
+            throw exportError("Invalid project name.")
+        }
+        
+        // MARK: Collect Files
+        
+        var archiveEntries: [(name: String, data: Data)] = []
+        var includedPaths = Set<String>()
+        
+        func addEntry(
+            path: String,
+            data: Data
+        ) throws {
+            
+            let validatedPath = try validateRelativePath(path)
+            
+            guard includedPaths.insert(validatedPath).inserted else {
+                throw exportError(
+                    "Duplicate export path: \(validatedPath)"
                 )
             }
             
-            let data = try Data(
-                contentsOf: fileURL(for: project.id, file: file)
+            archiveEntries.append(
+                (
+                    name: "\(rootName)/\(validatedPath)",
+                    data: data
+                )
             )
-            
-            entries.append((
-                name: "\(rootName)/\(relativePath)",
-                data: data
-            ))
         }
         
-        entries.append((
-            name: "\(rootName)/Info.plist",
-            data: project.infoPlistContent.data(using: .utf8) ?? Data()
-        ))
+        // MARK: Validate Project Files
+        
+        var fileIDs = Set<UUID>()
+        var filePaths = Set<String>()
+        
+        for file in project.files {
+            
+            let path = try validateRelativePath(file.relativePath)
+            
+            guard fileIDs.insert(file.id).inserted else {
+                throw exportError(
+                    "Duplicate IDEFile ID: \(file.id.uuidString)"
+                )
+            }
+            
+            guard filePaths.insert(path).inserted else {
+                throw exportError(
+                    "Duplicate project file path: \(path)"
+                )
+            }
+            
+            let reservedPaths: Set<String> = [
+                "Info.plist",
+                "AppIcon.png",
+                "Targets.json",
+                "Files.json"
+            ]
+            
+            guard !reservedPaths.contains(path) else {
+                throw exportError(
+                    "Project file uses a reserved path: \(path)"
+                )
+            }
+            
+            let fileURL = projectURL
+                .appendingPathComponent(path)
+                .standardizedFileURL
+            
+            guard fileURL.path.hasPrefix(
+                projectURL.standardizedFileURL.path + "/"
+            ) else {
+                throw exportError(
+                    "File escapes project directory: \(path)"
+                )
+            }
+            
+            guard fm.fileExists(atPath: fileURL.path) else {
+                throw exportError(
+                    "Project file is missing: \(path)"
+                )
+            }
+            
+            let values = try fileURL.resourceValues(
+                forKeys: [.isRegularFileKey, .isSymbolicLinkKey]
+            )
+            
+            guard values.isRegularFile == true,
+                  values.isSymbolicLink != true else {
+                throw exportError(
+                    "Invalid project file: \(path)"
+                )
+            }
+            
+            let data = try Data(contentsOf: fileURL)
+            
+            try addEntry(
+                path: path,
+                data: data
+            )
+        }
+        
+        // MARK: Info.plist
+        
+        let infoURL = infoPlistURL(for: project.id)
+        
+        guard fm.fileExists(atPath: infoURL.path) else {
+            throw exportError("Info.plist is missing.")
+        }
+        
+        let infoData = try Data(contentsOf: infoURL)
+        
+        guard let infoPlist = String(
+            data: infoData,
+            encoding: .utf8
+        ) else {
+            throw exportError("Info.plist is not valid UTF-8.")
+        }
+        
+        guard let parsedInfo = try? PropertyListSerialization.propertyList(
+            from: infoData,
+            options: [],
+            format: nil
+        ) as? [String: Any] else {
+            throw exportError("Info.plist is invalid.")
+        }
+        
+        let projectBundleIdentifier =
+        parsedInfo["CFBundleIdentifier"] as? String
+        ?? project.bundleIdentifier
+        
+        guard isValidBundleIdentifier(projectBundleIdentifier) else {
+            throw exportError(
+                "Invalid project Bundle Identifier: \(projectBundleIdentifier)"
+            )
+        }
+        
+        try addEntry(
+            path: "Info.plist",
+            data: infoData
+        )
+        
+        // MARK: App Icon
         
         let iconURL = appIconURL(for: project.id)
         
         if fm.fileExists(atPath: iconURL.path) {
             
-            entries.append((
-                name: "\(rootName)/AppIcon.png",
-                data: try Data(contentsOf: iconURL)
-            ))
+            let iconData = try Data(contentsOf: iconURL)
+            
+            guard !iconData.isEmpty else {
+                throw exportError("AppIcon.png is empty.")
+            }
+            
+            try addEntry(
+                path: "AppIcon.png",
+                data: iconData
+            )
         }
         
-        let archiveData = try ProjectZIPArchive.create(
-            entries: entries
+        // MARK: Files.json
+        
+        let filesJSON = try JSONEncoder().encode(project.files)
+        
+        try addEntry(
+            path: "Files.json",
+            data: filesJSON
         )
         
-        let safeFileName = rootName.isEmpty ? "Project" : rootName
+        // MARK: Targets.json
         
-        let outputURL = fm.temporaryDirectory
+        let targetsURL = projectURL
+            .appendingPathComponent("Targets.json")
+        
+        var targets: [IDEBuildTarget]
+        
+        if fm.fileExists(atPath: targetsURL.path) {
+            
+            let targetsData = try Data(contentsOf: targetsURL)
+            
+            do {
+                targets = try JSONDecoder().decode(
+                    [IDEBuildTarget].self,
+                    from: targetsData
+                )
+            } catch {
+                throw exportError(
+                    "Targets.json cannot be decoded: \(error.localizedDescription)"
+                )
+            }
+            
+        } else {
+            
+            
+            let swiftFileIDs = project.files
+                .filter {
+                    $0.relativePath.lowercased().hasSuffix(".swift")
+                }
+                .map(\.id)
+            
+            targets = [
+                IDEBuildTarget(
+                    name: "App",
+                    kind: .application,
+                    bundleIdentifier: projectBundleIdentifier,
+                    sourceFileIDs: swiftFileIDs,
+                    infoPlistContent: infoPlist,
+                    resources: [],
+                    entrySymbol: "_main"
+                )
+            ]
+        }
+        
+        // MARK: Validate Targets
+        
+        guard !targets.isEmpty else {
+            throw exportError("Targets.json is empty.")
+        }
+        
+        let applicationTargets = targets.filter {
+            $0.kind == .application
+        }
+        
+        guard applicationTargets.count == 1 else {
+            throw exportError(
+                "Exactly one Main App Target is required."
+            )
+        }
+        
+        var targetIDs = Set<UUID>()
+        var bundleIDs = Set<String>()
+        
+        for target in targets {
+            
+            guard targetIDs.insert(target.id).inserted else {
+                throw exportError(
+                    "Duplicate Target ID: \(target.id.uuidString)"
+                )
+            }
+            
+            guard isValidBundleIdentifier(target.bundleIdentifier) else {
+                throw exportError(
+                    "Invalid Bundle Identifier: \(target.bundleIdentifier)"
+                )
+            }
+            
+            guard bundleIDs.insert(target.bundleIdentifier).inserted else {
+                throw exportError(
+                    "Duplicate Bundle Identifier: \(target.bundleIdentifier)"
+                )
+            }
+            
+            guard !target.sourceFileIDs.isEmpty else {
+                throw exportError(
+                    "\(target.name) has no source files."
+                )
+            }
+            
+            guard Set(target.sourceFileIDs).count == target.sourceFileIDs.count else {
+                throw exportError(
+                    "\(target.name) contains duplicate source IDs."
+                )
+            }
+            
+            for fileID in target.sourceFileIDs {
+                
+                guard let file = project.files.first(
+                    where: { $0.id == fileID }
+                ) else {
+                    throw exportError(
+                        "\(target.name) references a missing source file ID: \(fileID)"
+                    )
+                }
+                
+                guard file.relativePath.lowercased().hasSuffix(".swift") else {
+                    throw exportError(
+                        "\(target.name) references a non-Swift file: \(file.relativePath)"
+                    )
+                }
+            }
+            
+            guard let plistData = target.infoPlistContent.data(using: .utf8),
+                  let plist = try? PropertyListSerialization.propertyList(
+                    from: plistData,
+                    options: [],
+                    format: nil
+                  ) as? [String: Any] else {
+                throw exportError(
+                    "\(target.name) has an invalid Info.plist."
+                )
+            }
+            
+            if target.kind == .extensions {
+                
+                guard let extensionDictionary =
+                        plist["NSExtension"] as? [String: Any],
+                      let extensionPoint =
+                        extensionDictionary["NSExtensionPointIdentifier"] as? String,
+                      !extensionPoint.isEmpty else {
+                    throw exportError(
+                        "\(target.name) is missing NSExtensionPointIdentifier."
+                    )
+                }
+            }
+            
+            for resource in target.resources {
+                
+                let sourcePath = try validateRelativePath(
+                    resource.sourceRelativePath
+                )
+                
+                _ = try validateRelativePath(
+                    resource.destinationRelativePath
+                )
+                
+                let sourceURL = projectURL
+                    .appendingPathComponent(sourcePath)
+                    .standardizedFileURL
+                
+                guard sourceURL.path.hasPrefix(
+                    projectURL.standardizedFileURL.path + "/"
+                ),
+                      fm.fileExists(atPath: sourceURL.path) else {
+                    throw exportError(
+                        "\(target.name) resource is missing: \(sourcePath)"
+                    )
+                }
+                
+                let values = try sourceURL.resourceValues(
+                    forKeys: [.isRegularFileKey, .isDirectoryKey, .isSymbolicLinkKey]
+                )
+                
+                guard values.isSymbolicLink != true,
+                      values.isRegularFile == true else {
+                    throw exportError(
+                        "Target resource must be a regular file: \(sourcePath)"
+                    )
+                }
+                
+                
+                if !includedPaths.contains(sourcePath) {
+                    
+                    let data = try Data(contentsOf: sourceURL)
+                    
+                    try addEntry(
+                        path: sourcePath,
+                        data: data
+                    )
+                }
+            }
+        }
+        
+        // MARK: Normalize Single-Target Mode
+        
+        if !targets.contains(where: { $0.kind == .extensions }) {
+            
+            guard let appIndex = targets.firstIndex(
+                where: { $0.kind == .application }
+            ) else {
+                throw exportError("Missing Main App Target.")
+            }
+            
+            
+            targets[appIndex].sourceFileIDs = project.files
+                .filter {
+                    $0.relativePath.lowercased().hasSuffix(".swift")
+                }
+                .map(\.id)
+        }
+        
+        // MARK: Write Permanent Targets.json
+        
+        let normalizedTargetsData = try JSONEncoder().encode(targets)
+        
+       
+        try normalizedTargetsData.write(
+            to: targetsURL,
+            options: .atomic
+        )
+        
+        try addEntry(
+            path: "Targets.json",
+            data: normalizedTargetsData
+        )
+        
+        // MARK: Create ZIP
+        
+        let zipData = try ProjectZIPArchive.create(
+            entries: archiveEntries
+        )
+        
+        guard !zipData.isEmpty else {
+            throw exportError("Failed to create project ZIP.")
+        }
+        
+        // MARK: Export Destination
+        
+        let exportDirectory = FileManager.default.temporaryDirectory
             .appendingPathComponent(UUID().uuidString, isDirectory: true)
-            .appendingPathComponent("\(safeFileName).zip")
         
         try fm.createDirectory(
-            at: outputURL.deletingLastPathComponent(),
+            at: exportDirectory,
             withIntermediateDirectories: true
         )
         
-        try archiveData.write(
+        let outputURL = exportDirectory
+            .appendingPathComponent("\(rootName).zip")
+        
+        try zipData.write(
             to: outputURL,
             options: .atomic
         )
+        
+        guard fm.fileExists(atPath: outputURL.path),
+              (try outputURL.resourceValues(
+                forKeys: [.fileSizeKey]
+              ).fileSize ?? 0) > 0 else {
+            throw exportError("Exported ZIP file is invalid.")
+        }
+        
+        lastError = nil
         
         return outputURL
     }
@@ -956,9 +1645,9 @@ public final class IDECore: ObservableObject {
         initialContent: String = ""
     ) -> IDEFile? {
         
-        guard let index = projects.firstIndex(
-            where: { $0.id == projectID }
-        ) else {
+        guard let index = projects.firstIndex(where: {
+            $0.id == projectID
+        }) else {
             return nil
         }
         
@@ -966,11 +1655,14 @@ public final class IDECore: ObservableObject {
             in: .whitespacesAndNewlines
         )
         
-        guard !cleanName.isEmpty,
-              !cleanName.contains("/"),
-              !cleanName.contains("\\"),
-              cleanName != ".",
-              cleanName != ".." else {
+        guard
+            !cleanName.isEmpty,
+            !cleanName.contains("/"),
+            !cleanName.contains("\\"),
+            !cleanName.contains("\0"),
+            cleanName != ".",
+            cleanName != ".."
+        else {
             return nil
         }
         
@@ -978,16 +1670,42 @@ public final class IDECore: ObservableObject {
             cleanName += ".swift"
         }
         
-        let targetURL = projectDirectory(for: projectID)
-            .appendingPathComponent(cleanName)
+        let reservedNames: Set<String> = [
+            "Targets.json",
+            "Files.json",
+            "Info.plist",
+            "AppIcon.png"
+        ]
         
-        if fm.fileExists(atPath: targetURL.path) {
+        guard !reservedNames.contains(where: {
+            $0.caseInsensitiveCompare(cleanName) == .orderedSame
+        }) else {
+            lastError = "This file name is reserved."
+            return nil
+        }
+        
+        guard !projects[index].files.contains(where: {
+            $0.relativePath.caseInsensitiveCompare(cleanName) == .orderedSame
+        }) else {
+            lastError = "File '\(cleanName)' already exists."
+            return nil
+        }
+        
+        let projectURL = projectDirectory(for: projectID)
+        let targetURL = projectURL.appendingPathComponent(cleanName)
+        
+        guard targetURL.deletingLastPathComponent().standardizedFileURL
+                == projectURL.standardizedFileURL else {
+            lastError = "Invalid file path."
+            return nil
+        }
+        
+        guard !fm.fileExists(atPath: targetURL.path) else {
             lastError = "File '\(cleanName)' already exists."
             return nil
         }
         
         do {
-            
             try Data(initialContent.utf8).write(
                 to: targetURL,
                 options: .atomic
@@ -1004,13 +1722,11 @@ public final class IDECore: ObservableObject {
             return newFile
             
         } catch {
-            
-            lastError =
-            "Failed to create file: \(error.localizedDescription)"
-            
+            lastError = "Failed to create file: \(error.localizedDescription)"
             return nil
         }
     }
+
     
     public func renameFile(
         in projectID: UUID,

@@ -15,7 +15,29 @@ enum BuildWorker {
         let fm = FileManager.default
         
         func log(_ message: String) {
-            continuation.yield(.log(message))
+            let trimmed = message.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { return }
+            
+            let lower = trimmed.lowercased()
+            
+            // Hide compiler internal messages.
+            if lower.contains("[frontend] starting compilation") {
+                return
+            }
+            
+            // Hide ordinary warnings.
+            if lower.contains("[warning]") ||
+                lower.contains("warning:") {
+                return
+            }
+            
+            // Hide redundant toolchain information.
+            if lower.contains("starting macro dylib signing") ||
+                lower.contains("starting background build worker") {
+                return
+            }
+            
+            continuation.yield(.log(trimmed))
         }
         
         func progress(_ value: Double) {
@@ -52,13 +74,8 @@ enum BuildWorker {
         
         progress(0.05)
         
-        log(
-            "Starting \(input.mode.rawValue) for '\(input.projectName)' (UUID: \(input.projectID.uuidString))"
-        )
         
-        log(
-            "Using SDK: \(input.sdkPath) (SDK \(input.sdkVersion), target iOS \(input.deploymentTarget))"
-        )
+        log("[Build] Preparing \(input.projectName)")
         
         if let swiftVersion = input.swiftVersion,
            !swiftVersion.isEmpty {
@@ -132,7 +149,8 @@ enum BuildWorker {
             continuation: continuation
         )
         
-        logTailer.start()
+        // Toolchain logs are still exported to toolchain-latest.log.
+        // Do not stream raw compiler output into the build UI.
         
         // MARK: Export Toolchain Log
         
@@ -293,7 +311,7 @@ enum BuildWorker {
             )
             
             log(
-                "Compiling \(file.name) (\(index + 1)/\(swiftFiles.count)) -> \(objURL.lastPathComponent)"
+                "[Build] Compiling \(file.name) (\(index + 1)/\(swiftFiles.count))"
             )
             
             let compileCode = invokeCompile(
@@ -312,7 +330,7 @@ enum BuildWorker {
                 frameworkSearchPaths: input.frameworkSearchPaths,
                 extraCompileFlags: input.extraCompileFlags,
                 log: { message in
-                    continuation.yield(.log(message))
+                    log(message)
                 }
             )
             
@@ -348,9 +366,7 @@ enum BuildWorker {
         
         let linkedBinaryURL = outDir.appendingPathComponent(execName)
         
-        log(
-            "Linking \(objectFiles.count) object(s) -> \(execName)"
-        )
+        log("[Build] Linking")
         
         let linkCode = invokeLink(
             session: session,
@@ -362,7 +378,9 @@ enum BuildWorker {
             entrySymbol: input.entrySymbol,
             frameworkSearchPaths: input.frameworkSearchPaths,
             librarySearchPaths: input.librarySearchPaths,
-            extraLinkFlags: input.extraLinkFlags
+            extraLinkFlags: input.extraLinkFlags, log: { message in
+                log(message)
+            }
         )
         
         guard linkCode == 0,
@@ -394,7 +412,7 @@ enum BuildWorker {
         
         // MARK: Package IPA
         
-        log("Packaging .ipa ZIP archive...")
+        log("[Build] Packaging IPA")
         
         let appBundlePrefix = "Payload/\(execName).app"
         
@@ -610,7 +628,7 @@ enum BuildWorker {
         return filtered.isEmpty ? "AppTarget" : filtered
     }
     // MARK: Compile
-    private static 
+    public static 
     func invokeCompile(
         session: ToolchainSession,
         moduleName: String,
@@ -1054,8 +1072,7 @@ enum BuildWorker {
     }
     // MARK: Link
     
-    private static 
-    func invokeLink(
+    public static func invokeLink(
         session: ToolchainSession,
         objectPaths: [String],
         outputPath: String,
@@ -1065,7 +1082,9 @@ enum BuildWorker {
         entrySymbol: String,
         frameworkSearchPaths: [String],
         librarySearchPaths: [String],
-        extraLinkFlags: [String]
+        extraLinkFlags: [String],
+        isBundle: Bool = false,
+        log: @escaping (String) -> Void
     ) -> Int32 {
         
         let sdkURL = URL(
@@ -1089,7 +1108,6 @@ enum BuildWorker {
         
         // MARK: - Compiler Runtime
         
-        // SDKs/iPhoneOS.sdk -> IDEWorkspace
         let workspaceURL = sdkURL
             .deletingLastPathComponent()
             .deletingLastPathComponent()
@@ -1106,6 +1124,7 @@ enum BuildWorker {
         guard FileManager.default.fileExists(
             atPath: platformRuntimeArchive.path
         ) else {
+            log("[Linker] iOS compiler runtime archive not found.")
             return 1
         }
         
@@ -1127,8 +1146,17 @@ enum BuildWorker {
         args.append("-arch")
         args.append("arm64")
         
-        args.append("-e")
-        args.append(entrySymbol)
+        // MARK: - Output Type
+        
+        if isBundle {
+            args.append("-bundle")
+            log("[Linker] Output type: MH_BUNDLE")
+        } else {
+            args.append("-e")
+            args.append(entrySymbol)
+            log("[Linker] Output type: MH_EXECUTE")
+            log("[Linker] Entry symbol: \(entrySymbol)")
+        }
         
         args.append("-lc++")
         args.append("-lSystem")
@@ -1146,20 +1174,18 @@ enum BuildWorker {
         
         // MARK: - Additional Framework Search Paths
         
-        for frameworkPath in frameworkSearchPaths {
-            if !frameworkPath.isEmpty {
-                args.append("-F")
-                args.append(frameworkPath)
-            }
+        for frameworkPath in frameworkSearchPaths
+        where !frameworkPath.isEmpty {
+            args.append("-F")
+            args.append(frameworkPath)
         }
         
         // MARK: - Additional Library Search Paths
         
-        for libraryPath in librarySearchPaths {
-            if !libraryPath.isEmpty {
-                args.append("-L")
-                args.append(libraryPath)
-            }
+        for libraryPath in librarySearchPaths
+        where !libraryPath.isEmpty {
+            args.append("-L")
+            args.append(libraryPath)
         }
         
         // MARK: - Object Files
@@ -1176,15 +1202,65 @@ enum BuildWorker {
         
         // MARK: - Link
         
-        return withCStringArray(args) {
-            argc, argv in
+        return withCStringArray(args) { argc, argv in
             
-            session.link(
+            let previousLogData =
+            (try? Data(contentsOf: session.logFileURL)) ?? Data()
+            
+            log("[Linker] Starting otc_link...")
+            
+            let result = session.link(
                 argc: argc,
                 argv: argv
             )
+            
+            log("[Linker] Exit code: \(result)")
+            
+            // Read diagnostics generated during this linker invocation.
+            
+            if let currentLogData = try? Data(
+                contentsOf: session.logFileURL
+            ) {
+                
+                let newLogData: Data
+                
+                if currentLogData.count > previousLogData.count {
+                    newLogData = currentLogData.suffix(
+                        currentLogData.count - previousLogData.count
+                    )
+                } else {
+                    newLogData = currentLogData
+                }
+                
+                let output = String(
+                    decoding: newLogData,
+                    as: UTF8.self
+                ).trimmingCharacters(
+                    in: .whitespacesAndNewlines
+                )
+                
+                if !output.isEmpty {
+                    
+                    log("========== Toolchain Linker Output ==========")
+                    
+                    output.enumerateLines { line, _ in
+                        log("[otc_link] \(line)")
+                    }
+                    
+                    log("========== End Toolchain Linker Output ==========")
+                    
+                } else {
+                    log("[Linker] No additional diagnostics in Toolchain log.")
+                }
+                
+            } else {
+                log("[Linker] Failed to read Toolchain log file.")
+            }
+            
+            return result
         }
     }
+
     
     
     // MARK: C Argument Bridge

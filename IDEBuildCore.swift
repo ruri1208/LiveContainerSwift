@@ -9,7 +9,7 @@ import UIKit
 public final class IDEBuild: ObservableObject {
     
     public static let shared = IDEBuild()
-    
+    private var isMultiTargetBuild = false
     @Published public private(set) var isBuilding: Bool = false
     @Published public private(set) var progress: Double = 0.0
     @Published public private(set) var logs: [String] = []
@@ -68,11 +68,59 @@ public final class IDEBuild: ObservableObject {
     }
     
     private func appendLog(_ line: String) {
+        
+        let message = line.trimmingCharacters(
+            in: .whitespacesAndNewlines
+        )
+        
+        guard !message.isEmpty else {
+            return
+        }
+        
+        let lower = message.lowercased()
+        
+        // Always preserve errors and warnings.
+        let isError =
+        lower.contains("error:") ||
+        lower.contains("fatal error:") ||
+        lower.contains("undefined symbol") ||
+        lower.contains("symbol(s) not found") ||
+        lower.contains("linker command failed") ||
+        lower.contains("[error]") ||
+        lower.contains("[multitarget error]")
+        
+        let isWarning =
+        lower.contains("warning:") ||
+        lower.contains("[warning]")
+        
+        // Keep essential build information.
+        let isImportant =
+        lower.contains("starting") ||
+        lower.contains("build started") ||
+        lower.contains("building") ||
+        lower.contains("compiling") ||
+        lower.contains("linking") ||
+        lower.contains("assembling") ||
+        lower.contains("embedded") ||
+        lower.contains("packaging") ||
+        lower.contains("build completed") ||
+        lower.contains("ipa exported") ||
+        lower.contains("cancelled") ||
+        lower.contains("cancellation") ||
+        lower.contains("validated") ||
+        lower.contains("target kind:") ||
+        lower.contains("module name:")
+        
+        // Keep only meaningful output.
+        guard isError || isWarning || isImportant else {
+            return
+        }
+        
         let formatter = DateFormatter()
         formatter.dateFormat = "HH:mm:ss"
         
         logs.append(
-            "[\(formatter.string(from: Date()))] \(line)"
+            "[\(formatter.string(from: Date()))] \(message)"
         )
     }
     
@@ -451,12 +499,93 @@ public final class IDEBuild: ObservableObject {
         lastIPAURL = nil
         logs.removeAll()
         
+        let targetsURL = core.projectDirectory(for: project.id)
+            .appendingPathComponent("Targets.json")
+        
+        isMultiTargetBuild = false
+        
         defer {
             isBuilding = false
             currentTask = nil
             workerTask = nil
+            isMultiTargetBuild = false
         }
+        // MARK: Resolve Build Targets
         
+        var multiTargetPlan: IDEMultiTargetBuildPlan?
+        
+        if fm.fileExists(atPath: targetsURL.path) {
+            do {
+                let data = try Data(contentsOf: targetsURL)
+                
+                let targets = try JSONDecoder().decode(
+                    [IDEBuildTarget].self,
+                    from: data
+                )
+                
+                guard !targets.isEmpty else {
+                    throw IDEMultiTargetBuildError.invalidTarget(
+                        "Targets.json contains no targets."
+                    )
+                }
+                
+                let hasExtensionTargets = targets.contains {
+                    $0.kind == .extensions
+                }
+                
+                if hasExtensionTargets {
+                    isMultiTargetBuild = true
+                    
+                    multiTargetPlan = IDEMultiTargetBuildPlan(
+                        projectID: project.id,
+                        projectName: project.name,
+                        sourceFiles: project.files,
+                        targets: targets
+                    )
+                    
+                    appendLog(
+                        "[MultiTarget] Loaded \(targets.count) target(s)."
+                    )
+                    
+                } else {
+                    // Single-Target:
+                    // Targets.json exists, but there are no Extensions.
+                    // Use the original BuildWorker pipeline.
+                    
+                    isMultiTargetBuild = false
+                    multiTargetPlan = nil
+                    
+                    appendLog(
+                        "[Build] Single-Target configuration detected."
+                    )
+                }
+                
+            } catch {
+                appendLog(
+                    "[Error] Unable to load Targets.json: \(error.localizedDescription)"
+                )
+                
+                return BuildResult(
+                    success: false,
+                    mode: mode,
+                    objectFiles: [],
+                    binaryURL: nil,
+                    ipaURL: nil,
+                    summary: "Invalid Target configuration"
+                )
+            }
+            
+        } else {
+            // Legacy project without Targets.json.
+            // Preserve the original Single-Target pipeline.
+            
+            isMultiTargetBuild = false
+            multiTargetPlan = nil
+            
+            appendLog(
+                "[Build] Single-Target configuration detected."
+            )
+        }
         // MARK: Resolve Toolchain
         
         func resolveDylibPath(_ storedPath: String?) -> URL? {
@@ -1117,14 +1246,97 @@ public final class IDEBuild: ObservableObject {
         let stream = AsyncStream<BuildEvent>.makeStream()
         
         let continuation = stream.continuation
-        
+        let workspaceURL = core.projectDirectory(
+            for: project.id
+        )
         let task = Task.detached(
             priority: .userInitiated
         ) {
-            let result = BuildWorker.execute(
-                input: input,
-                continuation: continuation
-            )
+            let result: BuildResult
+            
+            if let plan = multiTargetPlan {
+                
+                continuation.yield(
+                    .log("[MultiTarget] Starting Multi-Target Build...")
+                )
+                
+                do {
+                    guard let resourceDirectoryURL = input.resourceDirectoryURL else {
+                        throw IDEMultiTargetBuildError.invalidTarget(
+                            "Swift Resource Directory is unavailable."
+                        )
+                    }
+                    
+                    let configuration = IDEMultiTargetBuildConfiguration(
+                        iconURL: input.iconURL,
+                        workspaceURL: workspaceURL,
+                        outputDirectoryURL: input.outputDirectory,
+                        sdkPath: input.sdkPath,
+                        dylibURL: input.dylibURL,
+                        
+                        deploymentTarget: input.deploymentTarget,
+                        sdkVersion: input.sdkVersion,
+                        swiftVersion: input.swiftVersion,
+                        resourceDirectoryURL: resourceDirectoryURL,
+                        macroDirectoryURL: input.macroDirectoryURL,
+                        frameworkSearchPaths: input.frameworkSearchPaths,
+                        librarySearchPaths: input.librarySearchPaths,
+                        extraCompileFlags: input.extraCompileFlags,
+                        extraLinkFlags: input.extraLinkFlags
+                    )
+                    
+                    let multiResult = try IDEMultiTargetBuildEngine.build(
+                        plan: plan,
+                        configuration: configuration,
+                        onLog: { [weak self] message in
+                            Task { @MainActor in
+                                self?.appendLog(message)
+                            }
+                        },
+                        onProgress: { [weak self] value in
+                            Task { @MainActor in
+                                self?.progress = value
+                            }
+                        }
+                    )
+                    
+                    continuation.yield(
+                        .ipaCreated(multiResult.ipaURL, 0)
+                    )
+                    
+                    result = BuildResult(
+                        success: true,
+                        mode: input.mode,
+                        objectFiles: [],
+                        binaryURL: nil,
+                        ipaURL: multiResult.ipaURL,
+                        summary: "Multi-Target Build completed successfully."
+                    )
+                    
+                } catch {
+                    
+                    continuation.yield(
+                        .log("[MultiTarget Error] \(error.localizedDescription)")
+                    )
+                    
+                    result = BuildResult(
+                        success: false,
+                        mode: input.mode,
+                        objectFiles: [],
+                        binaryURL: nil,
+                        ipaURL: nil,
+                        summary: error.localizedDescription
+                    )
+                }
+                
+            } else {
+                
+                // Preserve the original Single Target pipeline.
+                result = BuildWorker.execute(
+                    input: input,
+                    continuation: continuation
+                )
+            }
             
             continuation.finish()
             return result
@@ -1137,7 +1349,6 @@ public final class IDEBuild: ObservableObject {
         for await event in stream.stream {
             receive(event)
         }
-        
         
         let result = await task.value
         
