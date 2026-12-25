@@ -1,6 +1,8 @@
-# LiveContainerSwift
+# LiveContainerStudio
 
-A lightweight iOS IPA container with a built-in Swift IDE, built with SwiftUI.
+A lightweight iOS IPA container with a built-in Swift IDE and multi-target build support.
+
+**Formerly known as LiveContainerSwift.**
 
 [English](#english) · [繁體中文](#繁體中文) · [简体中文](#简体中文) · [日本語](#日本語)
 
@@ -8,7 +10,9 @@ A lightweight iOS IPA container with a built-in Swift IDE, built with SwiftUI.
 
 ## English
 
-LiveContainerSwift is a lightweight iOS IPA container that allows users to install, sign, manage, and launch Guest Apps directly on their devices. It also includes a built-in Swift IDE, enabling on-device Swift development, compilation, and IPA packaging without requiring a Mac.
+LiveContainerStudio (formerly LiveContainerSwift) is a lightweight iOS IPA container that allows users to install, sign, manage, and launch Guest Apps directly on their devices. It also includes a built-in Swift IDE, enabling on-device Swift development, compilation, and IPA packaging without requiring a Mac.
+
+The IDE supports multi-target projects, allowing users to build an application together with its extensions and package them into a single IPA.
 
 ### Features
 
@@ -18,8 +22,9 @@ LiveContainerSwift is a lightweight iOS IPA container that allows users to insta
 - **Tweak Support** — Dynamically load and manage external tweaks for supported Guest Apps.
 - **Built-in Swift IDE** — Create and manage Swift projects directly on your device.
 - **On-device Compilation** — Compile and link Swift applications using the integrated Swift toolchain, including Swift Macro support.
+- **Multi-Target Build** — Create and build projects with multiple targets, including application and extension targets. Extensions are embedded into the main application and packaged together.
 - **Run & Archive** — Build and launch projects as Guest Apps, or package and export them as IPA files.
-- **Self-hosting** — LiveContainerSwift can compile itself using its built-in IDE.
+- **Self-hosting** — LiveContainerStudio can compile itself using its built-in IDE.
 
 ### Requirements
 
@@ -53,7 +58,9 @@ See the [Releases](https://github.com/ruri1208/LiveContainerSwift/releases) page
 
 ## 繁體中文
 
-LiveContainerSwift 是一款使用 SwiftUI 開發的輕量級 iOS IPA 容器，可直接在裝置上安裝、簽署、管理及啟動 Guest App。此外，內建 Swift IDE，讓使用者無須 Mac，即可直接在 iPhone 和 iPad 上開發、編譯 Swift 專案並打包成 IPA。
+LiveContainerStudio（舊名稱：LiveContainerSwift）是一款輕量級 iOS IPA 容器，可直接在裝置上安裝、簽署、管理及啟動 Guest App。此外，內建 Swift IDE，讓使用者無須 Mac，即可直接在 iPhone 和 iPad 上開發、編譯 Swift 專案並打包成 IPA。
+
+IDE 支援 Multi-Target Build，可在同一個專案中建置主應用程式及其 Extension，並將它們整合打包成同一個 IPA。
 
 ### 功能
 
@@ -63,8 +70,9 @@ LiveContainerSwift 是一款使用 SwiftUI 開發的輕量級 iOS IPA 容器，�
 - **Tweak 支援** — 動態載入及管理相容 Guest App 的外部 Tweak。
 - **內建 Swift IDE** — 直接在裝置上建立及管理 Swift 專案。
 - **裝置端編譯** — 使用整合的 Swift 工具鏈編譯及連結 Swift 應用程式，並支援 Swift Macro。
+- **Multi-Target Build** — 建立及建置包含多個 Target 的專案，支援主應用程式與 Extension Target。Extension 會嵌入主應用程式，並一起打包。
 - **Run 與 Archive** — 將專案建置並以 Guest App 啟動，或打包成 IPA 並匯出。
-- **Self-hosting** — LiveContainerSwift 可以透過內建 IDE 編譯自己。
+- **Self-hosting** — LiveContainerStudio 可以透過內建 IDE 編譯自己。
 
 ### 系統需求
 
@@ -98,7 +106,9 @@ Toolchain 和 ResourceDir 可從 [Releases](https://github.com/ruri1208/LiveCont
 
 ## 简体中文
 
-LiveContainerSwift 是一款使用 SwiftUI 开发的轻量级 iOS IPA 容器，可直接在设备上安装、签名、管理和启动 Guest App。此外，应用内置 Swift IDE，用户无需 Mac，即可直接在 iPhone 和 iPad 上开发、编译 Swift 项目并打包为 IPA。
+LiveContainerStudio（旧名称：LiveContainerSwift）是一款轻量级 iOS IPA 容器，可直接在设备上安装、签名、管理和启动 Guest App。此外，应用内置 Swift IDE，用户无需 Mac，即可直接在 iPhone 和 iPad 上开发、编译 Swift 项目并打包为 IPA。
+
+IDE 支持 Multi-Target Build，可以在同一个项目中构建主应用程序及其 Extension，并将它们整合打包为同一个 IPA。
 
 ### 功能
 
@@ -108,8 +118,9 @@ LiveContainerSwift 是一款使用 SwiftUI 开发的轻量级 iOS IPA 容器，�
 - **Tweak 支持** — 动态加载和管理兼容 Guest App 的外部 Tweak。
 - **内置 Swift IDE** — 直接在设备上创建和管理 Swift 项目。
 - **设备端编译** — 使用集成的 Swift 工具链编译和链接 Swift 应用程序，并支持 Swift Macro。
+- **Multi-Target Build** — 创建和构建包含多个 Target 的项目，支持主应用程序和 Extension Target。Extension 会嵌入主应用程序，并一起打包。
 - **Run 与 Archive** — 构建并以 Guest App 启动项目，或将项目打包为 IPA 并导出。
-- **Self-hosting** — LiveContainerSwift 可以通过内置 IDE 编译自身。
+- **Self-hosting** — LiveContainerStudio 可以通过内置 IDE 编译自身。
 
 ### 系统要求
 
@@ -143,7 +154,9 @@ Toolchain 和 ResourceDir 可从 [Releases](https://github.com/ruri1208/LiveCont
 
 ## 日本語
 
-LiveContainerSwift は SwiftUI で開発された軽量な iOS IPA コンテナです。デバイス上で Guest App のインストール、署名、管理、起動ができます。さらに、Swift IDE を内蔵しており、Mac を使用せずに iPhone および iPad 上で Swift プロジェクトの開発、コンパイル、IPA のパッケージ化が可能です。
+LiveContainerStudio（旧名称：LiveContainerSwift）は、軽量な iOS IPA コンテナです。デバイス上で Guest App のインストール、署名、管理、起動ができます。さらに、Swift IDE を内蔵しており、Mac を使用せずに iPhone および iPad 上で Swift プロジェクトの開発、コンパイル、IPA のパッケージ化が可能です。
+
+IDE は Multi-Target Build に対応しており、メインアプリとその Extension を同じプロジェクト内でビルドし、1 つの IPA にまとめることができます。
 
 ### 機能
 
@@ -153,8 +166,9 @@ LiveContainerSwift は SwiftUI で開発された軽量な iOS IPA コンテナ�
 - **Tweak 対応** — 対応する Guest App 向けに外部 Tweak を動的に読み込み、管理できます。
 - **Swift IDE 内蔵** — デバイス上で Swift プロジェクトを作成・管理できます。
 - **デバイス上でのコンパイル** — 統合された Swift ツールチェーンで Swift アプリをコンパイルおよびリンクできます。Swift Macro にも対応しています。
+- **Multi-Target Build** — 複数の Target を含むプロジェクトを作成・ビルドできます。メインアプリと Extension Target に対応し、Extension はメインアプリに組み込まれて一緒にパッケージ化されます。
 - **Run & Archive** — プロジェクトをビルドして Guest App として起動するか、IPA にパッケージ化して書き出せます。
-- **Self-hosting** — LiveContainerSwift 自身を内蔵 IDE でコンパイルできます。
+- **Self-hosting** — LiveContainerStudio 自身を内蔵 IDE でコンパイルできます。
 
 ### 必要環境
 
