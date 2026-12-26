@@ -921,7 +921,7 @@ private struct ContainerPresentationModifier: ViewModifier {
             } message: {
                 Text(errorMessage)
             }
-            .sheet(item: $shareItem) { item in
+            .fullScreenCover(item: $shareItem) { item in
                 exportSheetView(item: item)
             }
             .overlay {

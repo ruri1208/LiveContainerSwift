@@ -7,7 +7,7 @@ import UIKit
 
 @MainActor
 public final class IDEBuild: ObservableObject {
-    
+    @Published public private(set) var hasCompletedOperation = false
     public static let shared = IDEBuild()
     private var isMultiTargetBuild = false
     @Published public private(set) var isBuilding: Bool = false
@@ -495,6 +495,7 @@ public final class IDEBuild: ObservableObject {
         }
         
         isBuilding = true
+        hasCompletedOperation = false
         progress = 0.0
         lastIPAURL = nil
         logs.removeAll()
@@ -506,6 +507,8 @@ public final class IDEBuild: ObservableObject {
         
         defer {
             isBuilding = false
+            hasCompletedOperation = true
+            
             currentTask = nil
             workerTask = nil
             isMultiTargetBuild = false

@@ -444,7 +444,6 @@ public struct IDEView: View {
 private struct ProjectDetailView: View {
     
     let projectID: UUID
-    
     @ObservedObject var core: IDECore
     @ObservedObject var build: IDEBuild
    
@@ -1244,26 +1243,19 @@ private struct BuildConsoleSheet: View {
     
     @ToolbarContentBuilder
     private var buildConsoleToolbar: some ToolbarContent {
-        
-        ToolbarItem(placement: .topBarLeading) {
-            if build.isBuilding {
-                Button("Cancel") {
-                    build.cancelBuild()
+        if build.hasCompletedOperation { 
+            ToolbarItem(placement: .topBarLeading) {
+                Button("Copy") {
+                    UIPasteboard.general.string = build.logs.joined(separator: "\n")
                 }
+                .disabled(build.logs.isEmpty)
+                .accessibilityLabel("Copy Output")
+                
             }
-        }
-        
-        ToolbarItemGroup(placement: .topBarTrailing) {
-            Button {
-                UIPasteboard.general.string = build.logs.joined(separator: "\n")
-            } label: {
-                Image(systemName: "doc.on.doc")
-            }
-            .disabled(build.logs.isEmpty)
-            .accessibilityLabel("Copy Output")
-            
-            Button("Done") {
-                dismiss()
+            ToolbarItemGroup(placement: .topBarTrailing) {
+                Button("Done") {
+                    dismiss()
+                }
             }
         }
     }
@@ -1598,46 +1590,6 @@ struct SDKToolchainImportView: View {
             
         case .failure(let error):
             core.lastError = error.localizedDescription
-        }
-    }
-}
-
-struct CodeEditorView: View {
-    @Binding var text: String
-    @Binding var isFocused: Bool
-    
-    private let editorWidth: CGFloat = 2000
-    
-    private let editorFont = Font.system(
-        size: 17,
-        weight: .regular,
-        design: .monospaced
-    )
-    
-    @FocusState private var editorFocused: Bool
-    
-    var body: some View {
-        GeometryReader { geometry in
-            ScrollView([.horizontal, .vertical]) {
-                TextEditor(text: $text)
-                    .font(editorFont)
-                    .scrollContentBackground(.hidden)
-                    .focused($editorFocused)
-                    .frame(
-                        width: editorWidth,
-                        height: max(geometry.size.height, 600),
-                        alignment: .topLeading
-                    )
-                    .background(Color.clear)
-            }
-            .scrollIndicators(.visible)
-            .background(Color(uiColor: .systemBackground))
-        }
-        .onChange(of: editorFocused) { _, newValue in
-            isFocused = newValue
-        }
-        .onChange(of: isFocused) { _, newValue in
-            editorFocused = newValue
         }
     }
 }

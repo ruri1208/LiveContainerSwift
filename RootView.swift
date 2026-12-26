@@ -41,7 +41,6 @@ enum MainRootTab: String, CaseIterable, Identifiable {
 struct RootView: View {
     
     @State private var selectedTab: MainRootTab = .container
-    
     private let accentColor = Color.accentColor
     
     var body: some View {
@@ -102,6 +101,7 @@ struct RootView: View {
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
+                .contentShape(Rectangle())
                 .accessibilityLabel(tab.title)
                 .accessibilityAddTraits(isSelected ? .isSelected : [])
             }
@@ -110,14 +110,7 @@ struct RootView: View {
         .padding(.top, 8)
         .padding(.bottom, 6)
         .background {
-            Rectangle()
-                .fill(.regularMaterial)
-                .overlay(alignment: .top) {
-                    Rectangle()
-                        .fill(Color.primary.opacity(0.08))
-                        .frame(height: 0.5)
-                }
-                .ignoresSafeArea(edges: .bottom)
+            Color.clear.ignoresSafeArea()
         }
     }
 }
@@ -165,7 +158,6 @@ enum ContainerTab: String, CaseIterable, Identifiable {
 struct ContainerHubView: View {
     
     @State private var selectedTab: ContainerTab = .apps
-    
     private let accentColor = Color.accentColor
     
     var body: some View {
@@ -251,6 +243,7 @@ struct ContainerHubView: View {
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
+                .contentShape(Rectangle())
                 .accessibilityLabel(tab.title)
                 .accessibilityAddTraits(isSelected ? .isSelected : [])
             }
@@ -259,14 +252,7 @@ struct ContainerHubView: View {
         .padding(.top, 8)
         .padding(.bottom, 6)
         .background {
-            Rectangle()
-                .fill(.regularMaterial)
-                .overlay(alignment: .top) {
-                    Rectangle()
-                        .fill(Color.primary.opacity(0.08))
-                        .frame(height: 0.5)
-                }
-                .ignoresSafeArea(edges: .bottom)
+            Color.clear.ignoresSafeArea()
         }
     }
 }

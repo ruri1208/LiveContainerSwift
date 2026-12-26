@@ -134,24 +134,26 @@ struct StoreFeaturedApp: Identifiable, Hashable {
             ]
         ),
         
-        // MARK: LiveContainerSwift
+        // MARK: LiveContainerStudio
         
         StoreFeaturedApp(
-            id: "livecontainerswift",
-            name: "LiveContainerSwift",
+            id: "livecontainerstudio",
+            name: "LiveContainerStudio",
             subtitle: "A Pure Swift iOS Developer Hub.",
-            description: "An integrated iOS Developer Hub combining an app container and a native Swift IDE.",
+            description: "An integrated iOS Developer Hub combining an IPA container and a native Swift IDE with multi-target build support.",
             longDescription: """
-            LiveContainerSwift is a lightweight, pure Swift iOS Developer Hub.
+            LiveContainerStudio, formerly known as LiveContainerSwift, is a lightweight, pure Swift iOS Developer Hub.
             
             It combines an IPA Container with an integrated Swift IDE, bringing app management, development, and project workflows together in one application.
+            
+            The IDE supports multi-target projects, allowing users to build an application together with its extensions and package them into a single IPA.
             
             The project emphasizes native Swift implementation, straightforward operation, and reliable behavior.
             """,
             symbol: "shippingbox.fill",
             accent: .blue,
             platform: "iOS · iPadOS",
-            repositoryURL: "https://github.com/ruri1208/LiveContainerSwift",
+            repositoryURL: "https://github.com/ruri1208/LiveContainerStudio",
             features: [
                 "Native Swift IPA Container",
                 "Guest App installation and management",
@@ -159,6 +161,7 @@ struct StoreFeaturedApp: Identifiable, Hashable {
                 "Certificate and signing management",
                 "Integrated Swift IDE",
                 "On-device project building",
+                "Multi-target application and extension builds",
                 "IPA export workflow",
                 "Unified Developer Hub interface"
             ]
@@ -212,7 +215,7 @@ struct StoreView: View {
             .foregroundStyle(.secondary)
             
             Text("Discover My Apps")
-                .font(.system(size: 30, weight: .bold, design: .rounded))
+                .font(.title3.weight(.semibold))
                 .foregroundStyle(.primary)
             
             Text("""

@@ -14,7 +14,7 @@ struct SettingsView: View {
     private var fixFilePickerEnabled = false
     
     @ObservedObject private var store = ContainerStore.shared
-    
+    @State private var showBuildingAlert = false
     @State private var showGuestDefaultsConfirmation = false
     @State private var guestDefaultsCleanupCount: Int?
     
@@ -83,7 +83,11 @@ struct SettingsView: View {
                 "This removes cached and temporary files for the container and all installed guest apps. Installed apps and user data are preserved."
             )
         }
-        
+        .alert("Building", isPresented: $showBuildingAlert) {
+            Button("OK", role: .cancel) {}
+        } message: {
+            Text("/Library/Caches and /tmp cannot be cleared while Building is in progress. Please try again later.")
+        }
         // MARK: Guest UserDefaults Confirmation
         
         .confirmationDialog(
@@ -348,6 +352,16 @@ struct SettingsView: View {
                     .padding(.vertical, 13)
                 
                 creditLink(
+                    title: "Appwright",
+                    subtitle: "Swift Toolchain and IDE Technologies",
+                    url: "https://github.com/blackpaw-studio/appwright",
+                    iconURL: "https://github.com/blackpaw-studio.png"
+                )
+                
+                Divider()
+                    .padding(.vertical, 13)
+                
+                creditLink(
                     title: "Apple Developer",
                     subtitle: "Apple Frameworks and Technologies",
                     url: "https://developer.apple.com/",
@@ -395,7 +409,7 @@ struct SettingsView: View {
                                 .font(.headline)
                                 .foregroundStyle(.primary)
                             
-                            Text("LiveContainerSwift Developer")
+                            Text("LiveContainerStudio Developer")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                         }
@@ -412,7 +426,7 @@ struct SettingsView: View {
                 
                 Link(
                     destination: URL(
-                        string: "https://github.com/ruri1208/LiveContainerSwift"
+                        string: "https://github.com/ruri1208/LiveContainerStudio"
                     )!
                 ) {
                     HStack(spacing: 13) {
@@ -420,7 +434,7 @@ struct SettingsView: View {
                         featureIcon("chevron.left.forwardslash.chevron.right")
                         
                         VStack(alignment: .leading, spacing: 4) {
-                            Text("LiveContainerSwift")
+                            Text("LiveContainerStudio")
                                 .font(.subheadline.weight(.semibold))
                                 .foregroundStyle(.primary)
                             
@@ -663,6 +677,12 @@ struct SettingsView: View {
     // MARK: - Cleanup Execution
     
     private func runCleanup() {
+        
+        guard !IDEBuild.shared.isBuilding else {
+            showBuildingAlert = true
+            return
+        }
+        
         isCleaning = true
         
         let appsSnapshot = store.installedApps
